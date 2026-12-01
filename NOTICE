@@ -1,0 +1,17 @@
+AXZ Compression Codec
+Copyright (c) 2026 José Ignacio Aragón.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Clean-Room Implementation Notice:
+All source files in `c/`, `odin/`, `tests/`, and `bench/` are 100% original
+clean-room implementations written in C11 and Odin with zero external runtime
+dependencies beyond the system C/OS runtime (POSIX/Win32) and the Odin core
+library for the native Odin implementation.
+
+Third-Party Code:
+None. Zero third-party source files or copyleft libraries are included or linked.

@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: axz
+Description: AXZ high-throughput SIMD-native lossless compression library
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -laxz -pthread
+Cflags: -I${includedir}
