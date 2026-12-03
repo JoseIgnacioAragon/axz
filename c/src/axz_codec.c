@@ -29,6 +29,16 @@ AXZ_INLINE uint64_t axz_min_match_mask(uint32_t mm) {
     return AXZ_MASK6;
 }
 
+_Thread_local uint32_t axz_exp_hist = 0;
+_Thread_local uint32_t axz_exp_strip_off = 0;
+_Thread_local bool     axz_exp_ld_ok = false;
+_Thread_local uint32_t axz_exp_strip_len = 0;
+_Thread_local bool     axz_exp_ld_reset = false;
+#ifdef AXZ_DBG_STATS
+unsigned long long axz_dbg_tok, axz_dbg_lit, axz_dbg_far;
+unsigned long long axz_dbg_c[16];
+#endif
+
 void axz_peak_hash6_tag(uint64_t v, uint32_t *out_bucket, uint32_t *out_tag) {
     uint64_t mul = (v & AXZ_MASK6) * 0x9E3779B97F4A7C15ull;
     *out_bucket = (uint32_t)(mul >> (64u - AXZ_PEAK_HASH_BITS));
@@ -254,6 +264,10 @@ static axz_stream_mode_t axz_peak_encode_stream(
     uint32_t roi_shift, bool allow_nib6, const axz_static_lut_t *static_lut,
     uint32_t *out_comp_len, bool *out_used_static
 ) {
+#ifdef AXZ_EXP_NONIB
+    return AXZ_STREAM_RAW;
+#endif
+
     *out_comp_len = n;
     *out_used_static = false;
     if (n < 64u) return AXZ_STREAM_RAW;
@@ -373,10 +387,12 @@ typedef struct axz_peak_cfg {
     bool     is_max;
     bool     allow_nib6_meta;
     bool     skip_random_guard;
+    uint8_t  extra_flags;
 } axz_peak_cfg_t;
 
 static axz_peak_cfg_t axz_peak_config_for_level(int level, bool is_packet) {
     axz_peak_cfg_t c;
+    c.extra_flags       = 0;
     c.min_match         = is_packet ? 5u : 6u;
     c.short_near        = is_packet ? 16384u : 8192u;
     c.lazy_cap          = 32u;
@@ -416,6 +432,9 @@ static uint32_t axz_peak_finalize(
     uint32_t ext_l_len, uint32_t ext_m_len, uint32_t ext_off_len,
     axz_chunk_mode_t *out_mode
 ) {
+#ifdef AXZ_DBG_STATS
+    axz_dbg_tok += tok_raw_len; axz_dbg_lit += lit_raw_len; axz_dbg_far += ext_off_len;
+#endif
     /* Fast-skip random / incompressible chunks */
     if (!cfg->skip_random_guard && !use_dict && tok_raw_len <= 16u && lit_raw_len >= 512u) {
         uint64_t seen[4] = {0, 0, 0, 0};
@@ -479,6 +498,12 @@ static uint32_t axz_peak_finalize(
         }
     }
 
+#ifdef AXZ_EXP_OFF8
+    uint32_t off8_nw = 0;
+#ifndef AXZ_OFF8_GAIN_SHIFT
+#define AXZ_OFF8_GAIN_SHIFT 4u          /* used only when it removes at least 1/16 of the offset bytes */
+#endif
+#endif
     /* 4. 1-bit Rep0 on offsets (stored in sc->tmp_esc) */
     if (tok_raw_len >= 64u) {
         uint32_t rep_new_cnt = 0, rep_bytes = 0;
@@ -491,6 +516,23 @@ static uint32_t axz_peak_finalize(
                 off_total_len = rep_bytes;
             }
         }
+#ifdef AXZ_EXP_OFF8
+        {
+            /* Same repeat mask, but a new distance under 256 takes one byte: a width mask, the low bytes
+               of all new distances, then the high bytes of the wide ones. */
+            uint32_t mask_bytes = (tok_raw_len + 7u) >> 3;
+            const uint8_t *no = sc->tmp_esc + mask_bytes;
+            uint32_t nw = 0;
+            for (uint32_t k = 0; k < rep_new_cnt; k++) nw += axz_load_u16(no + (size_t)k * 2u) >= 256u;
+            uint32_t nbytes = mask_bytes + 4u + ((rep_new_cnt + 7u) >> 3) + rep_new_cnt + nw;
+            if (nbytes + (off_total_len >> AXZ_OFF8_GAIN_SHIFT) < off_total_len) {
+                off_hi_mode   = AXZ_STREAM_REP0N;
+                off_hi_comp   = rep_new_cnt;
+                off_total_len = nbytes;
+                off8_nw       = nw;
+            }
+        }
+#endif
     }
 
     /* Revert marginal Nib/Rep0 if Peak_Tiny (7B header) beats Peak_Small (18B header) */
@@ -530,12 +572,17 @@ static uint32_t axz_peak_finalize(
 
     uint8_t flags = 0;
     if ((ext_l_len + ext_m_len) * 8u < tok_raw_len) flags |= AXZ_PEAK_FLAG_COLD_EXT;
+    flags |= cfg->extra_flags;
     if (use_dict)   flags |= AXZ_PEAK_FLAG_STATIC_DICT;
     if (tok_static) flags |= AXZ_PEAK_FLAG_TOK_STATIC_LUT;
     if (lit_static) flags |= AXZ_PEAK_FLAG_LIT_STATIC_LUT;
     if (cfg->min_match == 4u)      flags |= (uint8_t)(1u << AXZ_PEAK_MIN_MATCH_SHIFT);
     else if (cfg->min_match == 5u) flags |= (uint8_t)(2u << AXZ_PEAK_MIN_MATCH_SHIFT);
+#ifdef AXZ_EXP_WINDOW
+    else if (cfg->min_match == 3u) flags |= (uint8_t)(3u << AXZ_PEAK_MIN_MATCH_SHIFT);
+#else
     else if (cfg->min_match == 8u) flags |= (uint8_t)(3u << AXZ_PEAK_MIN_MATCH_SHIFT);
+#endif
 
     if (mode == AXZ_CHUNK_PEAK_TINY) {
         axz_peak_tiny_header_t th;
@@ -581,6 +628,22 @@ static uint32_t axz_peak_finalize(
         if (tok_raw_len > 0) { memcpy(dst + p, sc->offsets, tok_raw_len * 2u); p += tok_raw_len * 2u; }
     } else if (off_hi_mode == AXZ_STREAM_REP0) {
         memcpy(dst + p, sc->tmp_esc, off_total_len); p += off_total_len;
+#ifdef AXZ_EXP_OFF8
+    } else if (off_hi_mode == AXZ_STREAM_REP0N) {
+        uint32_t mask_bytes = (tok_raw_len + 7u) >> 3, nc = off_hi_comp, wb = (nc + 7u) >> 3;
+        const uint8_t *no = sc->tmp_esc + mask_bytes;
+        uint8_t *o = dst + p;
+        memcpy(o, sc->tmp_esc, mask_bytes); o += mask_bytes;
+        axz_store_u32(o, off8_nw); o += 4u;
+        uint8_t *wm = o; memset(wm, 0, wb); o += wb;
+        uint8_t *lo = o, *hi = o + nc;
+        for (uint32_t k = 0; k < nc; k++) {
+            uint16_t v = axz_load_u16(no + (size_t)k * 2u);
+            lo[k] = (uint8_t)v;
+            if (v >= 256u) { wm[k >> 3] |= (uint8_t)(1u << (k & 7u)); *hi++ = (uint8_t)(v >> 8); }
+        }
+        p += off_total_len;
+#endif
     } else {
         memcpy(dst + p, sc->off_lo, tok_raw_len); p += tok_raw_len;
         memcpy(dst + p, sc->tmp_offh, off_hi_comp); p += off_hi_comp;
@@ -839,8 +902,8 @@ static uint32_t axz_compress_chunk_peak(
             off16 = (uint16_t)match_off;
             rep0  = match_off;
         } else {
-            off16 = (uint16_t)(AXZ_PEAK_NEAR_LIMIT | (match_off & 0x03FFu));
-            *ext_off_p++ = (uint8_t)(match_off >> 10);
+            off16 = (uint16_t)(AXZ_PEAK_NEAR_LIMIT | (match_off & AXZ_FAR_MASK));
+            *ext_off_p++ = (uint8_t)(match_off >> AXZ_FAR_SHIFT);
             rep0 = 0;
         }
         axz_store_u16(off_p, off16); off_p += 2u;
@@ -914,7 +977,7 @@ AXZ_INLINE void axz_hc_probe(
     while (c != AXZ_HC_NIL && steps < AXZ_HC_MAX_CHAIN) {
         steps++;
         uint32_t o = pos - c;
-        if (o >= AXZ_CHUNK_SIZE) break;
+        if (o >= AXZ_WINDOW_MAX) break;
         if (((axz_load_u64(src + c) ^ cur8) & mask) == 0) {
             if (bl < min_match || (bl < max_len && src[c + bl] == src[pos + bl])) {
                 uint32_t m = axz_count_match(src + pos, src + c, max_len);
@@ -974,6 +1037,18 @@ static uint32_t axz_compress_chunk_hc(
         total_len = dict_prefix + src_len;
     }
 
+#ifdef AXZ_EXP_WINDOW
+    if (!use_dict && !is_packet && axz_exp_hist > 0) {
+        uint32_t hist = axz_exp_hist;
+        src = src_in - hist;
+        dict_prefix = hist;
+        total_len = hist + src_len;
+        for (uint32_t p = 0; p < hist; p++) {
+            axz_hc_insert(src, p, head, prev, mask);
+        }
+    }
+#endif
+
     uint8_t *tok_p     = sc->tokens;
     uint8_t *off_p     = sc->offsets;
     uint8_t *olo_p     = sc->off_lo;
@@ -983,10 +1058,10 @@ static uint32_t axz_compress_chunk_hc(
     uint32_t ext_l_len = 0, ext_m_len = 0;
     uint32_t rep0 = 1u;
 
-    uint32_t ip          = use_dict ? dict_prefix : 1u;
+    uint32_t ip          = (dict_prefix > 0) ? dict_prefix : 1u;
     uint32_t anchor      = dict_prefix;
     uint32_t match_limit = total_len - AXZ_MIN_REMAIN;
-    if (!use_dict) axz_hc_insert(src, 0, head, prev, mask);
+    if (dict_prefix == 0) axz_hc_insert(src, 0, head, prev, mask);
 
     while (ip < match_limit) {
         uint32_t match_len = 0, match_off = 0;
@@ -1033,8 +1108,8 @@ static uint32_t axz_compress_chunk_hc(
             off16 = (uint16_t)match_off;
             rep0  = match_off;
         } else {
-            off16 = (uint16_t)(AXZ_PEAK_NEAR_LIMIT | (match_off & 0x03FFu));
-            *ext_off_p++ = (uint8_t)(match_off >> 10);
+            off16 = (uint16_t)(AXZ_PEAK_NEAR_LIMIT | (match_off & AXZ_FAR_MASK));
+            *ext_off_p++ = (uint8_t)(match_off >> AXZ_FAR_SHIFT);
             rep0 = 0;
         }
         axz_store_u16(off_p, off16); off_p += 2u;
@@ -1072,10 +1147,22 @@ static uint32_t axz_compress_chunk_hc(
 /* Emits standard AXZ Peak chunks so decode uses the same SIMD path.         */
 /* ------------------------------------------------------------------------- */
 
+#ifndef AXZ_DP_MAX_CHAIN
 #define AXZ_DP_MAX_CHAIN 32u
+#endif
 #define AXZ_DP_RELAX_CAP 32u
 #define AXZ_DP_SKIP_LEN  128u
 #define AXZ_DP_INF       0x3FFFFFFFu
+/* Shortest match the level-5 parser emits. With AXZ_EXP_MM3 a 3-byte match is allowed at the repeat
+   distance, or at a distance below AXZ_MM3_NEAR where it still costs less than three literals. */
+#ifdef AXZ_EXP_MM3
+#define AXZ_DP_MM 3u
+#else
+#define AXZ_DP_MM 4u
+#endif
+#ifndef AXZ_MM3_NEAR
+#define AXZ_MM3_NEAR 256u
+#endif
 
 AXZ_INLINE uint32_t axz_dp_match_cost(uint32_t mlen, uint32_t moff, uint32_t cur_rep0) {
     uint32_t cost;
@@ -1083,15 +1170,28 @@ AXZ_INLINE uint32_t axz_dp_match_cost(uint32_t mlen, uint32_t moff, uint32_t cur
         cost = 18u; /* ~1 B token + 1 bit Rep0 mask */
     } else if (moff < 256u) {
         cost = 38u; /* ~1 B token + off_lo + zero off_hi */
+#ifdef AXZ_EXP_BIGFAR
+    } else if (moff < AXZ_BIGFAR_NEAR_LIMIT) {
+        cost = 44u;
+    } else if (moff < (1u << (AXZ_FAR_SHIFT + 8u))) {
+        cost = 60u;
+    } else {
+        cost = 76u; /* token + off16 + 2 distance bytes */
+    }
+#else
     } else if (moff < AXZ_PEAK_NEAR_LIMIT) {
         cost = 44u; /* ~1 B token + 2 B near offset */
     } else {
         cost = 60u; /* ~1 B token + 2 B off16 + 1 B ext_off */
     }
-    uint32_t exc = mlen - 4u;
+#endif
+    uint32_t exc = mlen - AXZ_DP_MM;
     if (exc >= 15u) {
         cost += 16u * (1u + (exc - 15u) / 255u);
     }
+#ifdef AXZ_DP_SEQ_COST
+    cost += AXZ_DP_SEQ_COST; /* decode-time price of emitting one more sequence */
+#endif
     return cost;
 }
 
@@ -1137,6 +1237,18 @@ static uint32_t axz_compress_chunk_dp(
     }
 
     axz_peak_cfg_t cfg = axz_peak_config_for_level(5, is_packet);
+#ifdef AXZ_EXP_MM3
+    if (!axz_lane_scratch_ensure_mm3(sc)) {
+        return axz_compress_chunk_hc(src_in, src_len, dst, sc, is_packet, dict, out_mode);
+    }
+    uint32_t *mm3 = sc->mm3_tab;
+    memset(mm3, 0xFF, ((size_t)1u << AXZ_MM3_HASH_BITS) * sizeof(uint32_t));
+    cfg.min_match = 3u;
+#define AXZ_MM3_HASH(v4) ((((v4) & 0xFFFFFFu) * 2654435761u) >> (32u - AXZ_MM3_HASH_BITS))
+#endif
+#if defined(AXZ_EXP_MINDIST)
+    if (AXZ_EXP_MINDIST >= 32u && !is_packet) cfg.extra_flags |= (uint8_t)AXZ_PEAK_FLAG_MIN_DIST32;
+#endif
     uint32_t *head     = sc->hc_head;
     uint32_t *prev     = sc->hc_prev;
     uint32_t *dp_price = sc->dp_price;
@@ -1159,6 +1271,53 @@ static uint32_t axz_compress_chunk_dp(
         src = work;
         total_len = dict_prefix + src_len;
     }
+
+#ifdef AXZ_EXP_WINDOW
+    if (!use_dict && !is_packet && axz_exp_hist > 0) {
+        uint32_t hist = axz_exp_hist;
+        src = src_in - hist;
+        dict_prefix = hist;
+        total_len = hist + src_len;
+        for (uint32_t p = 0; p < hist; p++) {
+            axz_hc_insert(src, p, head, prev, AXZ_MASK4);
+        }
+#ifdef AXZ_EXP_MM3
+        for (uint32_t p = hist > AXZ_MM3_NEAR ? hist - AXZ_MM3_NEAR : 0u; p < hist; p++) {
+            mm3[AXZ_MM3_HASH(axz_load_u32(src + p))] = p;
+        }
+#endif
+    }
+#endif
+
+#ifdef AXZ_EXP_LONGWIN
+    /* Long-distance candidates: one table per strip holding the last position of each 8-byte hash.
+       Positions are absolute within the strip; abs0 is the strip position of src[0]. */
+#ifndef AXZ_LD_SAMPLE
+#define AXZ_LD_SAMPLE 8u                /* one position in this many is an anchor (power of two) */
+#endif
+#ifndef AXZ_LD_MIN
+#define AXZ_LD_MIN 8u
+#endif
+    uint32_t *ld = NULL;
+    uint32_t abs0 = 0, ld_shift = 0;
+    if (!use_dict && !is_packet && axz_exp_ld_ok && axz_exp_strip_off >= dict_prefix) {
+        if (axz_exp_ld_reset) {
+            /* first parsed chunk of a strip: size the table to the strip's anchor count and clear it */
+            axz_exp_ld_reset = false;
+            if (axz_lane_scratch_ensure_ld(sc, axz_exp_strip_len / AXZ_LD_SAMPLE)) {
+                memset(sc->ld_tab, 0xFF, ((size_t)1u << sc->ld_bits) * sizeof(uint32_t));
+            }
+        }
+        if (sc->ld_tab != NULL && sc->ld_bits != 0u) {
+            ld = sc->ld_tab;
+            ld_shift = 64u - sc->ld_bits;
+            abs0 = axz_exp_strip_off - dict_prefix;
+        }
+    }
+#define AXZ_LD_HASH(v8) ((uint32_t)(((v8) * 0x9E3779B97F4A7C15ull) >> ld_shift))
+#define AXZ_LD_SAMPLED(v8) ((((uint32_t)(((v8) * 0x9E3779B97F4A7C15ull) >> 24)) & (AXZ_LD_SAMPLE - 1u)) == 0u)
+    uint32_t ld_last_o = 0, ld_last_end = 0;
+#endif
 
     /* Chunk-adaptive literal cost table (1/16-byte units, 1 byte = 16) */
     uint8_t top_syms[63];
@@ -1213,10 +1372,43 @@ static uint32_t axz_compress_chunk_dp(
         uint32_t best_off = 0u;
 
         /* Check Rep0 first */
-        if (cur_rep0 > 0 && cur_rep0 <= pos && axz_load_u32(src + pos - cur_rep0) == cur4) {
+#ifndef AXZ_EXP_MINDIST
+#define AXZ_EXP_MINDIST 1u
+#endif
+#ifndef AXZ_EXP_MAXDIST
+#define AXZ_EXP_MAXDIST 0xFFFFFFFFu
+#endif
+#ifdef AXZ_EXP_MM3
+        {
+            /* nearest earlier position with the same three bytes */
+            uint32_t h3 = AXZ_MM3_HASH(cur4);
+            uint32_t c3 = mm3[h3];
+            mm3[h3] = pos;
+            if (c3 != AXZ_HC_NIL) {
+                uint32_t o3 = pos - c3;
+                if (o3 >= AXZ_EXP_MINDIST && o3 < AXZ_MM3_NEAR && o3 != cur_rep0 &&
+                    ((axz_load_u32(src + c3) ^ cur4) & 0xFFFFFFu) == 0u) {
+                    uint32_t mp = cur_p + axz_dp_match_cost(3u, o3, cur_rep0);
+                    if (mp < dp_price[pos + 3u]) {
+                        dp_price[pos + 3u] = mp;
+                        dp_mlen[pos + 3u]  = 3u;
+                        dp_moff[pos + 3u]  = o3;
+                        dp_rep0[pos + 3u]  = o3;
+                    }
+                }
+            }
+        }
+        if (cur_rep0 >= AXZ_EXP_MINDIST && cur_rep0 <= pos &&
+            ((axz_load_u32(src + pos - cur_rep0) ^ cur4) & 0xFFFFFFu) == 0u) {
+            /* axz_count_match takes the first four bytes as already equal */
+            uint32_t rm = (axz_load_u32(src + pos - cur_rep0) == cur4)
+                          ? axz_count_match(src + pos, src + pos - cur_rep0, max_len) : 3u;
+#else
+        if (cur_rep0 >= AXZ_EXP_MINDIST && cur_rep0 <= pos && axz_load_u32(src + pos - cur_rep0) == cur4) {
             uint32_t rm = axz_count_match(src + pos, src + pos - cur_rep0, max_len);
+#endif
             uint32_t cap = rm < AXZ_DP_RELAX_CAP ? rm : AXZ_DP_RELAX_CAP;
-            for (uint32_t k = 4u; k <= cap; k++) {
+            for (uint32_t k = AXZ_DP_MM; k <= cap; k++) {
                 uint32_t mp = cur_p + axz_dp_match_cost(k, cur_rep0, cur_rep0);
                 if (mp < dp_price[pos + k]) {
                     dp_price[pos + k] = mp;
@@ -1243,12 +1435,16 @@ static uint32_t axz_compress_chunk_dp(
         while (c != AXZ_HC_NIL && steps < AXZ_DP_MAX_CHAIN && best_len < AXZ_DP_SKIP_LEN) {
             steps++;
             uint32_t o = pos - c;
-            if (o >= AXZ_CHUNK_SIZE) break;
-            if (axz_load_u32(src + c) == cur4 &&
+            if (o >= AXZ_WINDOW_MAX) break;
+            if (o >= AXZ_EXP_MINDIST && o <= AXZ_EXP_MAXDIST && axz_load_u32(src + c) == cur4 &&
                 (best_len < 4u || (best_len < max_len && src[c + best_len] == src[pos + best_len]))) {
                 uint32_t m = axz_count_match(src + pos, src + c, max_len);
                 if (m > best_len) {
+#ifdef AXZ_EXP_BIGFAR
+                    uint32_t nrep = (o < AXZ_BIGFAR_NEAR_LIMIT) ? o : 0u;
+#else
                     uint32_t nrep = (o < AXZ_PEAK_NEAR_LIMIT) ? o : 0u;
+#endif
                     uint32_t cap = m < AXZ_DP_RELAX_CAP ? m : AXZ_DP_RELAX_CAP;
                     for (uint32_t k = best_len + 1u; k <= cap; k++) {
                         uint32_t mp = cur_p + axz_dp_match_cost(k, o, cur_rep0);
@@ -1275,6 +1471,53 @@ static uint32_t axz_compress_chunk_dp(
             c = prev[c];
         }
 
+#ifdef AXZ_EXP_LONGWIN
+        if (ld && AXZ_LD_SAMPLED(cur8)) {
+            /* Only anchors enter the table: positions whose 8 bytes hash to a fixed pattern. Both copies of
+               a repeat pick the same anchors, so the table reaches AXZ_LD_SAMPLE times further back for
+               its size. An anchor can sit anywhere inside the repeat, hence the walk back below. */
+            uint32_t h2   = AXZ_LD_HASH(cur8);
+            uint32_t cand = ld[h2];
+            uint32_t apos = abs0 + pos;
+            ld[h2] = apos;
+            if (cand != AXZ_HC_NIL && cand < apos) {
+                uint32_t o = apos - cand;
+                /* only distances that reach behind the local buffer; the chain covers the rest */
+                if (o > pos && o < (1u << (AXZ_FAR_SHIFT + 16u)) && axz_load_u64(src + pos - o) == cur8 &&
+                    !(o == ld_last_o && pos < ld_last_end)) {
+                    uint32_t fwd = axz_count_match(src + pos, src + pos - o, max_len);
+                    uint32_t back = 0, back_max = pos - dict_prefix;
+                    if (back_max > cand) back_max = cand;                /* the source stays inside the strip */
+                    const uint8_t *cp = src + pos, *sp = src + pos - o;
+                    while (back < back_max && *(cp - back - 1) == *(sp - back - 1)) back++;
+                    while (back > 0 && dp_price[pos - back] == AXZ_DP_INF) back--;
+                    uint32_t q = pos - back, m = back + fwd;
+                    ld_last_o = o; ld_last_end = pos + fwd;
+                    /* a far source costs a cache miss at decode time, so it has to pay for itself in length */
+                    if (m >= AXZ_LD_MIN && (back > 0 || m > best_len)) {
+                        uint32_t qp = dp_price[q], qrep = dp_rep0[q];
+                        uint32_t k0 = back + 1u > AXZ_LD_MIN ? back + 1u : AXZ_LD_MIN;   /* targets after pos only */
+                        if (back == 0 && k0 < best_len + 1u) k0 = best_len + 1u;
+                        uint32_t cap = m < k0 + AXZ_DP_RELAX_CAP ? m : k0 + AXZ_DP_RELAX_CAP;
+                        for (uint32_t k = k0; k <= cap; k++) {
+                            uint32_t mp = qp + axz_dp_match_cost(k, o, qrep);
+                            if (mp < dp_price[q + k]) {
+                                dp_price[q + k] = mp; dp_mlen[q + k] = k; dp_moff[q + k] = o; dp_rep0[q + k] = 0u;
+                            }
+                        }
+                        if (m > cap) {
+                            uint32_t mp = qp + axz_dp_match_cost(m, o, qrep);
+                            if (mp < dp_price[q + m]) {
+                                dp_price[q + m] = mp; dp_mlen[q + m] = m; dp_moff[q + m] = o; dp_rep0[q + m] = 0u;
+                            }
+                        }
+                        if (fwd > best_len) { best_len = fwd; best_off = o; }
+                    }
+                }
+            }
+        }
+#endif
+
         /* Fast-skip long matches (>= AXZ_DP_SKIP_LEN) to keep repetitive inputs fast */
         if (best_len >= AXZ_DP_SKIP_LEN && best_off > 0u) {
             uint32_t end_p = pos + best_len;
@@ -1287,6 +1530,15 @@ static uint32_t axz_compress_chunk_dp(
             for (uint32_t p = tail_s; p < ins_end; p++) {
                 axz_hc_insert(src, p, head, prev, AXZ_MASK4);
             }
+#ifdef AXZ_EXP_LONGWIN
+            if (ld) {
+                /* keep the long-distance table dense enough across skipped spans */
+                for (uint32_t p = pos + 1u; p < ins_end; p++) {
+                    uint64_t v8 = axz_load_u64(src + p);
+                    if (AXZ_LD_SAMPLED(v8)) ld[AXZ_LD_HASH(v8)] = abs0 + p;
+                }
+            }
+#endif
             /* Only skip ahead if no intermediate position already holds a cheaper path */
             pos = end_p - 1u;
         }
@@ -1312,6 +1564,9 @@ static uint32_t axz_compress_chunk_dp(
     uint8_t *ohi_p     = sc->off_hi;
     uint8_t *lit_p     = sc->literals;
     uint8_t *ext_off_p = sc->ext_off;
+#ifdef AXZ_EXP_BIGFAR
+    uint8_t *ext_b_p   = sc->tmp_offh;      /* second distance plane, free until finalize */
+#endif
     uint32_t ext_l_len = 0, ext_m_len = 0;
     uint32_t anchor    = dict_prefix;
 
@@ -1320,6 +1575,20 @@ static uint32_t axz_compress_chunk_dp(
         uint32_t match_len = dp_mlen[end_p];
         uint32_t match_off = dp_moff[end_p];
         uint32_t ip        = end_p - match_len;
+#ifdef AXZ_EXP_MATCHCAP
+        /* Split a long match into pieces of at most AXZ_EXP_MATCHCAP bytes at the same distance. */
+        uint32_t full_end = end_p;
+        uint32_t piece_ip = ip;
+      axz_next_piece:
+        ip = piece_ip;
+        match_len = full_end - piece_ip;
+        if (match_len > AXZ_EXP_MATCHCAP) {
+            match_len = AXZ_EXP_MATCHCAP;
+            if (full_end - piece_ip - match_len < 4u) match_len = full_end - piece_ip - 4u;
+        }
+        end_p = ip + match_len;
+        piece_ip = end_p;
+#endif
 
         uint32_t cur_lits = ip - anchor;
         if (cur_lits > 0u) {
@@ -1327,25 +1596,54 @@ static uint32_t axz_compress_chunk_dp(
             lit_p += cur_lits;
         }
 
+#ifdef AXZ_DBG_STATS
+        axz_dbg_c[0]++; if (match_off < 16u) axz_dbg_c[1]++; else if (match_off < 32u) axz_dbg_c[2]++;
+        if (match_len > 32u) axz_dbg_c[3+0]++; /* reuse slot 3 */
+        if (match_len > 32u) axz_dbg_c[9] += (match_len - 1u) / 32u;
+        if (cur_lits >= 7u) axz_dbg_c[10]++;
+        if (cur_lits >= 15u) axz_dbg_c[11] += 1u + (cur_lits - 15u) / 255u;
+        if (match_len - AXZ_DP_MM >= 15u) axz_dbg_c[12] += 1u + (match_len - AXZ_DP_MM - 15u) / 255u;
+        if (cur_lits >= 7u) axz_dbg_c[13] += 1u + (cur_lits - 7u) / 255u;
+        if (cur_lits > 32u || match_len > 32u) axz_dbg_c[3]++;
+        if (cur_lits >= 15u) axz_dbg_c[4]++; if (match_len - AXZ_DP_MM >= 15u) axz_dbg_c[5]++;
+        if (match_len <= 8u) axz_dbg_c[6]++; if (cur_lits == 0u) axz_dbg_c[7]++;
+        if (match_off >= AXZ_PEAK_NEAR_LIMIT) axz_dbg_c[8]++;
+#endif
         uint32_t lit_code = cur_lits < 15u ? cur_lits : 15u;
-        uint32_t m_excess = match_len - 4u;
+        uint32_t m_excess = match_len - AXZ_DP_MM;
         uint32_t m_code   = m_excess < 15u ? m_excess : 15u;
         *tok_p++ = (uint8_t)((lit_code << 4) | m_code);
         if (cur_lits >= 15u) axz_emit_extra_len(sc->ext_l, &ext_l_len, cur_lits - 15u);
         if (m_excess >= 15u) axz_emit_extra_len(sc->ext_m, &ext_m_len, m_excess - 15u);
 
         uint16_t off16;
+#ifdef AXZ_EXP_BIGFAR
+        if (match_off < AXZ_BIGFAR_NEAR_LIMIT) {
+            off16 = (uint16_t)match_off;
+        } else if (match_off < (1u << (AXZ_FAR_SHIFT + 8u))) {
+            off16 = (uint16_t)(AXZ_BIGFAR_NEAR_LIMIT | (match_off & AXZ_FAR_MASK));
+            *ext_off_p++ = (uint8_t)(match_off >> AXZ_FAR_SHIFT);
+        } else {
+            off16 = (uint16_t)(AXZ_PEAK_NEAR_LIMIT | (match_off & AXZ_FAR_MASK));
+            *ext_off_p++ = (uint8_t)(match_off >> AXZ_FAR_SHIFT);
+            *ext_b_p++   = (uint8_t)(match_off >> (AXZ_FAR_SHIFT + 8u));
+        }
+#else
         if (match_off < AXZ_PEAK_NEAR_LIMIT) {
             off16 = (uint16_t)match_off;
         } else {
-            off16 = (uint16_t)(AXZ_PEAK_NEAR_LIMIT | (match_off & 0x03FFu));
-            *ext_off_p++ = (uint8_t)(match_off >> 10);
+            off16 = (uint16_t)(AXZ_PEAK_NEAR_LIMIT | (match_off & AXZ_FAR_MASK));
+            *ext_off_p++ = (uint8_t)(match_off >> AXZ_FAR_SHIFT);
         }
+#endif
         axz_store_u16(off_p, off16); off_p += 2u;
         *olo_p++ = (uint8_t)(off16 & 0xFFu);
         *ohi_p++ = (uint8_t)(off16 >> 8);
 
         anchor = end_p;
+#ifdef AXZ_EXP_MATCHCAP
+        if (piece_ip < full_end) goto axz_next_piece;
+#endif
     }
 
     uint32_t tail_lits = total_len - anchor;
@@ -1354,6 +1652,20 @@ static uint32_t axz_compress_chunk_dp(
         lit_p += tail_lits;
     }
 
+#ifdef AXZ_EXP_BIGFAR
+    {
+        /* ext region becomes [u32 nA][plane A][plane B]; empty when there is no mid or far distance */
+        uint32_t na = (uint32_t)(ext_off_p - sc->ext_off);
+        uint32_t nb = (uint32_t)(ext_b_p - sc->tmp_offh);
+        if (na > 0u) {
+            memmove(sc->ext_off + 4u, sc->ext_off, na);
+            axz_store_u32(sc->ext_off, na);
+            memcpy(sc->ext_off + 4u + na, sc->tmp_offh, nb);
+            ext_off_p = sc->ext_off + 4u + na + nb;
+        }
+        cfg.extra_flags |= (uint8_t)AXZ_PEAK_FLAG_BIGFAR;
+    }
+#endif
     return axz_peak_finalize(
         src_in, src_len, dst, sc, &cfg, dict, use_dict,
         (uint32_t)(tok_p - sc->tokens), (uint32_t)(lit_p - sc->literals),
@@ -1578,7 +1890,7 @@ static bool axz_peak_tail(
         if (off >= AXZ_PEAK_NEAR_LIMIT) {
             if (eo >= ext_off_end) return false;
             size_t hi = *eo++;
-            off = (off & 0x03FFu) | (hi << 10);
+            off = (off & AXZ_FAR_MASK) | (hi << AXZ_FAR_SHIFT);
         }
         if (l_len > (size_t)(op_end - o) || l_len > (size_t)(lit_end - lp)) return false;
         if (l_len > 0) { axz_tail_copy_small(o, lp, l_len); o += l_len; lp += l_len; }
@@ -1695,6 +2007,26 @@ static bool axz_peak_loop_branchless_avx2(
             size_t l_len  = tok >> 4;
             size_t m_code = tok & 15u;
 
+#ifdef AXZ_OPT_MASKSEL
+            /* Unconditional loads plus masks: a ternary around a load compiles to a branch. */
+            size_t el0 = ext_l[0];
+            size_t em0 = ext_m[0];
+            size_t is_le = (l_len == 15u);
+            l_len += el0 & (0u - is_le);
+            ext_l += is_le;
+
+            size_t is_me = (m_code == 15u);
+            size_t m_len = m_code + min_match + (em0 & (0u - is_me));
+            ext_m += is_me;
+
+            if (has_far) {
+                size_t eo0 = ext_off[0];
+                size_t is_far = (off >= AXZ_PEAK_NEAR_LIMIT);
+                size_t far_off = (off & AXZ_FAR_MASK) | (eo0 << AXZ_FAR_SHIFT);
+                off ^= (off ^ far_off) & (0u - is_far);
+                ext_off += is_far;
+            }
+#else
             size_t is_le = (l_len == 15u);
             l_len += is_le ? (size_t)ext_l[0] : 0u;
             ext_l += is_le;
@@ -1705,10 +2037,11 @@ static bool axz_peak_loop_branchless_avx2(
 
             if (has_far) {
                 size_t is_far = (off >= AXZ_PEAK_NEAR_LIMIT);
-                size_t far_off = (off & 0x03FFu) | ((size_t)ext_off[0] << 10);
+                size_t far_off = (off & AXZ_FAR_MASK) | ((size_t)ext_off[0] << AXZ_FAR_SHIFT);
                 off = is_far ? far_off : off;
                 ext_off += is_far;
             }
+#endif
 
             if (AXZ_UNLIKELY((l_len | m_len) > 32u)) {
                 if (AXZ_UNLIKELY(lit_p > b->lit_end || ext_l > b->ext_l_end || ext_m > b->ext_m_end || ext_off > b->ext_off_end)) {
@@ -1786,6 +2119,890 @@ static bool axz_peak_loop_branchless_avx2(
     return true;
 }
 
+
+#ifdef AXZ_OPT_LEAN
+/* Lean fast loop: one loop condition, hoisted far handling, mask selects on unconditional loads. */
+AXZ_TARGET_AVX2 static inline __attribute__((always_inline))
+bool axz_peak_loop_lean_impl(
+    const uint8_t *tok_p, const uint8_t *off_p, const uint8_t *lit_p,
+    const uint8_t *ext_l, const uint8_t *ext_m, const uint8_t *ext_off,
+    uint8_t *dst, const axz_peak_bounds_t *b, uint32_t raw_size, uint32_t fast_margin,
+    const size_t min_match, const bool has_far
+) {
+    uint8_t *op          = dst;
+    uint8_t *op_fast_end = (raw_size > fast_margin) ? (dst + raw_size - fast_margin) : dst;
+    const uint8_t *dst_base    = b->dst_base;
+    const uint8_t *tok_end     = b->tok_end;
+    const uint8_t *lit_end     = b->lit_end;
+    const uint8_t *ext_l_end   = b->ext_l_end;
+    const uint8_t *ext_m_end   = b->ext_m_end;
+    const uint8_t *ext_off_end = b->ext_off_end;
+
+    bool has_pending = false;
+    size_t pend_l = 0, pend_m = 0, pend_off = 0;
+
+    while (tok_p < tok_end && op < op_fast_end) {
+        if (AXZ_UNLIKELY(lit_p > lit_end || ext_l > ext_l_end || ext_m > ext_m_end || ext_off > ext_off_end)) {
+            return false;
+        }
+#ifdef AXZ_OPT_WIDE64
+        size_t batch = (size_t)(lit_end - lit_p) >> 6;
+#else
+        size_t batch = (size_t)(lit_end - lit_p) >> 5;
+#endif
+        size_t lim   = (size_t)(ext_l_end - ext_l) + 32u;
+        if (lim < batch) batch = lim;
+        lim = (size_t)(ext_m_end - ext_m) + 32u;
+        if (lim < batch) batch = lim;
+        if (has_far) {
+            lim = (size_t)(ext_off_end - ext_off) + 32u;
+            if (lim < batch) batch = lim;
+        }
+#ifdef AXZ_OPT_WIDE64
+        lim = (size_t)(op_fast_end - op) >> 7; /* a fast sequence writes at most 128 bytes */
+#else
+        lim = (size_t)(op_fast_end - op) >> 6; /* a fast sequence writes at most 64 bytes */
+#endif
+        if (lim < batch) batch = lim;
+        if (batch == 0) batch = 1u;
+        lim = (size_t)(tok_end - tok_p);
+        if (lim < batch) batch = lim;
+        const uint8_t *tok_batch_end = tok_p + batch;
+
+        do {
+            size_t tok = *tok_p++;
+            size_t off = axz_load_u16(off_p); off_p += 2u;
+            size_t el0 = ext_l[0];
+            size_t em0 = ext_m[0];
+            size_t l_len  = tok >> 4;
+            size_t m_code = tok & 15u;
+            size_t is_le  = (tok + 16u) >> 8;
+            size_t is_me  = (m_code + 1u) >> 4;
+            l_len += el0 & (0u - is_le);
+            ext_l += is_le;
+            size_t m_len = m_code + min_match + (em0 & (0u - is_me));
+            ext_m += is_me;
+
+            if (has_far) {
+#ifdef AXZ_OPT_FAR_BRANCH
+                if (AXZ_UNLIKELY(off >= AXZ_PEAK_NEAR_LIMIT)) {
+                    off = (off & AXZ_FAR_MASK) | ((size_t)(*ext_off++) << AXZ_FAR_SHIFT);
+                }
+#else
+                size_t eo0     = ext_off[0];
+                size_t is_far  = (off + (0x10000u - AXZ_PEAK_NEAR_LIMIT)) >> 16;
+                size_t far_off = (off & AXZ_FAR_MASK) | (eo0 << AXZ_FAR_SHIFT);
+                off ^= (off ^ far_off) & (0u - is_far);
+                ext_off += is_far;
+#endif
+            }
+
+#ifdef AXZ_OPT_WIDE64
+            if (AXZ_UNLIKELY(((l_len | m_len) > 64u) | ((off < 32u) & (m_len > 32u)))) {
+#else
+            if (AXZ_UNLIKELY((l_len | m_len) > 32u)) {
+#endif
+                if (AXZ_UNLIKELY(lit_p > lit_end || ext_l > ext_l_end || ext_m > ext_m_end || ext_off > ext_off_end)) {
+                    return false;
+                }
+                if (l_len == 15u + 255u) {
+                    for (;;) {
+                        if (AXZ_UNLIKELY(ext_l >= ext_l_end)) return false;
+                        uint8_t eb = *ext_l++; l_len += eb; if (eb != 255u) break;
+                    }
+                }
+                if (m_len == min_match + 15u + 255u) {
+                    for (;;) {
+                        if (AXZ_UNLIKELY(ext_m >= ext_m_end)) return false;
+                        uint8_t eb = *ext_m++; m_len += eb; if (eb != 255u) break;
+                    }
+                }
+                if (AXZ_UNLIKELY(l_len > (size_t)(lit_end - lit_p))) return false;
+                if (AXZ_UNLIKELY(l_len + m_len > (size_t)(op_fast_end - op))) {
+                    has_pending = true; pend_l = l_len; pend_m = m_len; pend_off = off; break;
+                }
+                _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)lit_p));
+                if (l_len > 32u) axz_wild_copy_32_from32(op, lit_p, l_len);
+                op += l_len; lit_p += l_len;
+                if (AXZ_UNLIKELY((off - 1u) >= (size_t)(op - dst_base))) return false;
+                const uint8_t *msrc = op - off;
+                if (off >= 32u) {
+                    _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)msrc));
+                    if (m_len > 32u) axz_wild_copy_32_from32(op, msrc, m_len);
+                } else if (off >= 16u) {
+                    _mm_storeu_si128((__m128i *)op, _mm_loadu_si128((const __m128i *)msrc));
+                    if (m_len > 16u) axz_wild_copy_16_from16(op, msrc, m_len);
+                } else {
+                    axz_copy_overlap_fast_avx2(op, msrc, off, m_len);
+                }
+                op += m_len;
+                break; /* output advanced by an unbounded amount: recompute the batch */
+            }
+
+            _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)lit_p));
+#ifdef AXZ_OPT_WIDE64
+            _mm256_storeu_si256((__m256i *)(op + 32), _mm256_loadu_si256((const __m256i *)(lit_p + 32)));
+#endif
+            op += l_len; lit_p += l_len;
+            if (AXZ_UNLIKELY((off - 1u) >= (size_t)(op - dst_base))) return false;
+            const uint8_t *msrc = op - off;
+#ifdef AXZ_OPT_COPY16X2
+            if (AXZ_LIKELY(off >= 16u)) {
+                _mm_storeu_si128((__m128i *)op,        _mm_loadu_si128((const __m128i *)msrc));
+                _mm_storeu_si128((__m128i *)(op + 16), _mm_loadu_si128((const __m128i *)(msrc + 16)));
+            } else {
+                axz_copy_overlap_fast_avx2(op, msrc, off, m_len);
+            }
+#else
+            if (AXZ_LIKELY(off >= 32u)) {
+                _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)msrc));
+#ifdef AXZ_OPT_WIDE64
+                _mm256_storeu_si256((__m256i *)(op + 32), _mm256_loadu_si256((const __m256i *)(msrc + 32)));
+#endif
+            } else if (off >= 16u) {
+                _mm_storeu_si128((__m128i *)op,        _mm_loadu_si128((const __m128i *)msrc));
+                _mm_storeu_si128((__m128i *)(op + 16), _mm_loadu_si128((const __m128i *)(msrc + 16)));
+            } else {
+                axz_copy_overlap_fast_avx2(op, msrc, off, m_len);
+            }
+#endif
+            op += m_len;
+        } while (tok_p < tok_batch_end);
+        if (has_pending) break;
+    }
+
+    uint8_t *op_end = dst + raw_size;
+    if (op > op_end || lit_p > lit_end) return false;
+    if (has_pending || tok_p < tok_end) {
+        return axz_peak_tail(
+            tok_p, tok_end, off_p, lit_p, lit_end,
+            ext_l, ext_l_end, ext_m, ext_m_end, ext_off, ext_off_end,
+            dst_base, op, op_end, has_pending, pend_l, pend_m, pend_off, min_match);
+    }
+    size_t tail_rem = (size_t)(op_end - op);
+    if (tail_rem != (size_t)(lit_end - lit_p) ||
+        ext_l != ext_l_end || ext_m != ext_m_end || ext_off != ext_off_end) {
+        return false;
+    }
+    if (tail_rem > 0) axz_tail_copy_small(op, lit_p, tail_rem);
+    return true;
+}
+
+AXZ_TARGET_AVX2 AXZ_NOINLINE
+static bool axz_peak_loop_lean_far_avx2(
+    const uint8_t *tok_p, const uint8_t *off_p, const uint8_t *lit_p,
+    const uint8_t *ext_l, const uint8_t *ext_m, const uint8_t *ext_off,
+    uint8_t *dst, const axz_peak_bounds_t *b, uint32_t raw_size, uint32_t fast_margin, size_t min_match
+) {
+    return axz_peak_loop_lean_impl(tok_p, off_p, lit_p, ext_l, ext_m, ext_off, dst, b, raw_size, fast_margin, min_match, true);
+}
+
+AXZ_TARGET_AVX2 AXZ_NOINLINE
+static bool axz_peak_loop_lean_near_avx2(
+    const uint8_t *tok_p, const uint8_t *off_p, const uint8_t *lit_p,
+    const uint8_t *ext_l, const uint8_t *ext_m, const uint8_t *ext_off,
+    uint8_t *dst, const axz_peak_bounds_t *b, uint32_t raw_size, uint32_t fast_margin, size_t min_match
+) {
+    return axz_peak_loop_lean_impl(tok_p, off_p, lit_p, ext_l, ext_m, ext_off, dst, b, raw_size, fast_margin, min_match, false);
+}
+
+#ifdef AXZ_OPT_MM_SPEC
+#define AXZ_LEAN_SPEC(name, mm, far) \
+AXZ_TARGET_AVX2 AXZ_NOINLINE \
+static bool name( \
+    const uint8_t *tok_p, const uint8_t *off_p, const uint8_t *lit_p, \
+    const uint8_t *ext_l, const uint8_t *ext_m, const uint8_t *ext_off, \
+    uint8_t *dst, const axz_peak_bounds_t *b, uint32_t raw_size, uint32_t fast_margin \
+) { \
+    return axz_peak_loop_lean_impl(tok_p, off_p, lit_p, ext_l, ext_m, ext_off, dst, b, raw_size, fast_margin, mm, far); \
+}
+AXZ_LEAN_SPEC(axz_peak_loop_lean_far4_avx2, 4u, true)
+AXZ_LEAN_SPEC(axz_peak_loop_lean_near4_avx2, 4u, false)
+AXZ_LEAN_SPEC(axz_peak_loop_lean_far6_avx2, 6u, true)
+AXZ_LEAN_SPEC(axz_peak_loop_lean_near6_avx2, 6u, false)
+#endif
+#endif /* AXZ_OPT_LEAN */
+
+
+#ifdef AXZ_OPT_RESOLVE
+/* ------------------------------------------------------------------------- */
+/* Two-phase PEAK decode.                                                    */
+/* Phase 1 (resolve): tokens, length extensions and far-offset bytes are     */
+/* turned into fixed-width arrays 32 sequences at a time, and every match    */
+/* distance is validated against the running output position in SIMD.        */
+/* Phase 2 (copy): one literal copy and one match copy per sequence.         */
+/* The wire format is unchanged.                                             */
+/* ------------------------------------------------------------------------- */
+#define AXZ_RS_BLOCK   1024u            /* sequences resolved per block (multiple of 32) */
+#ifndef AXZ_RS_PF_FIXED
+#define AXZ_RS_PF_FIXED 4              /* far entries per group fetched without a loop branch */
+#endif
+#define AXZ_RS_BIG     255u             /* marker in len arrays: real value is in the side list */
+#define AXZ_RS_EXT_MAX 224u             /* an extension byte >= this sends its group to the scalar path */
+#ifdef AXZ_RS_MATCH64
+#define AXZ_RS_MARGIN  96u
+#else
+#define AXZ_RS_MARGIN  64u              /* fast copies stop this far before the end of the chunk */
+#endif
+
+typedef struct axz_rs_state {
+    const uint8_t *tok, *tok_end;
+    const uint8_t *off;                 /* u16 per token */
+    const uint8_t *ext_l, *ext_l_end;
+    const uint8_t *ext_m, *ext_m_end;
+    const uint8_t *ext_off, *ext_off_end;
+    uint32_t pos;                       /* output position after the sequences resolved so far */
+    uint32_t lit_used;                  /* literal bytes consumed by the sequences resolved so far */
+    uint32_t hist;                      /* readable bytes before the chunk */
+    uint32_t raw_size, lit_cnt;
+    uint32_t min_match;
+    uint32_t min_dist;                  /* 32 when the chunk promises it, else 1 */
+    const uint8_t *ext_b, *ext_b_end;   /* BIGFAR: second plane, one byte per far code */
+    const uint8_t *dst;                 /* start of the chunk's output, for prefetching far sources */
+    uint32_t near_limit;                /* first code that is not a direct distance */
+    bool bigfar;
+} axz_rs_state_t;
+
+/* Exact scalar resolve of one sequence. Handles extension chains and far offsets with full checks. */
+AXZ_INLINE bool axz_rs_one(axz_rs_state_t *st, uint8_t *L, uint8_t *M, uint32_t *O, uint32_t *big, uint32_t *nbig) {
+    uint32_t tok = *st->tok++;
+    uint32_t l = tok >> 4;
+    if (l == 15u) {
+        for (;;) {
+            if (st->ext_l >= st->ext_l_end) return false;
+            uint32_t b = *st->ext_l++; l += b;
+            if (b != 255u) break;
+            if (l > st->raw_size) return false;
+        }
+    }
+    uint32_t mc = tok & 15u;
+    uint32_t m = mc + st->min_match;
+    if (mc == 15u) {
+        for (;;) {
+            if (st->ext_m >= st->ext_m_end) return false;
+            uint32_t b = *st->ext_m++; m += b;
+            if (b != 255u) break;
+            if (m > st->raw_size) return false;
+        }
+    }
+    uint32_t o = axz_load_u16(st->off); st->off += 2u;
+    if (o >= st->near_limit) {
+        uint32_t code = o;
+        if (st->ext_off >= st->ext_off_end) return false;
+        o = (code & AXZ_FAR_MASK) | ((uint32_t)(*st->ext_off++) << AXZ_FAR_SHIFT);
+        if (st->bigfar && code >= AXZ_PEAK_NEAR_LIMIT) {
+            if (st->ext_b >= st->ext_b_end) return false;
+            o |= (uint32_t)(*st->ext_b++) << (AXZ_FAR_SHIFT + 8u);
+        }
+    }
+    if (l > st->raw_size - st->pos) return false;
+    uint32_t p_lit = st->pos + l;
+    if (m > st->raw_size - p_lit) return false;
+    if (o < st->min_dist || o > p_lit + st->hist) return false;
+    if (l > st->lit_cnt - st->lit_used) return false;
+    st->lit_used += l;
+    st->pos = p_lit + m;
+    if (l >= AXZ_RS_BIG) { big[(*nbig)++] = l; *L = (uint8_t)AXZ_RS_BIG; } else { *L = (uint8_t)l; }
+    if (m >= AXZ_RS_BIG) { big[(*nbig)++] = m; *M = (uint8_t)AXZ_RS_BIG; } else { *M = (uint8_t)m; }
+    *O = o;
+    return true;
+}
+
+/* Portable decode of a PEAK chunk through the same exact resolver. Used when AVX2 is not active. */
+static bool axz_peak_decode_resolved_scalar(
+    const uint8_t *tok_p, uint32_t tok_cnt, const uint8_t *off_p,
+    const uint8_t *lit_p, uint32_t lit_cnt,
+    const uint8_t *ext_l, const uint8_t *ext_l_end,
+    const uint8_t *ext_m, const uint8_t *ext_m_end,
+    const uint8_t *ext_off, const uint8_t *ext_off_end,
+    uint8_t *dst, const uint8_t *dst_base, uint32_t raw_size, uint32_t min_match, bool has_far,
+    bool min32, bool bigfar
+) {
+    axz_rs_state_t st;
+    st.tok = tok_p; st.tok_end = tok_p + tok_cnt; st.off = off_p;
+    st.ext_l = ext_l; st.ext_l_end = ext_l_end;
+    st.ext_m = ext_m; st.ext_m_end = ext_m_end;
+    st.ext_off = ext_off; st.ext_off_end = ext_off_end;
+    st.pos = 0; st.lit_used = 0; st.hist = (uint32_t)(dst - dst_base);
+    st.raw_size = raw_size; st.lit_cnt = lit_cnt; st.min_match = min_match;
+    st.min_dist = min32 ? 32u : 1u;
+    st.bigfar = bigfar;
+    st.dst = dst;
+    st.near_limit = bigfar ? AXZ_BIGFAR_NEAR_LIMIT : AXZ_PEAK_NEAR_LIMIT;
+    st.ext_b = ext_off_end; st.ext_b_end = ext_off_end;
+    if (bigfar && has_far) {
+        if ((size_t)(ext_off_end - ext_off) < 4u) return false;
+        uint32_t na = axz_load_u32(ext_off);
+        if ((size_t)na > (size_t)(ext_off_end - ext_off) - 4u) return false;
+        st.ext_off = ext_off + 4u; st.ext_off_end = st.ext_off + na;
+        st.ext_b = st.ext_off_end; st.ext_b_end = ext_off_end;
+    }
+    uint8_t *op = dst;
+    const uint8_t *lit = lit_p;
+    while (st.tok < st.tok_end) {
+        uint8_t l8, m8; uint32_t o, big[2], nbig = 0;
+        if (!axz_rs_one(&st, &l8, &m8, &o, big, &nbig)) return false;
+        uint32_t bi = 0;
+        size_t l = l8, m = m8;
+        if (l == AXZ_RS_BIG) l = big[bi++];
+        if (m == AXZ_RS_BIG) m = big[bi++];
+        memcpy(op, lit, l);
+        op += l; lit += l;
+        const uint8_t *msrc = op - o;
+        if (o >= m) memcpy(op, msrc, m);
+        else { for (size_t k = 0; k < m; k++) op[k] = msrc[k]; }
+        op += m;
+    }
+    if (st.ext_l != st.ext_l_end || st.ext_m != st.ext_m_end || st.ext_off != st.ext_off_end || st.ext_b != st.ext_b_end) return false;
+    uint32_t tail = raw_size - st.pos;
+    if (tail != lit_cnt - st.lit_used) return false;
+    if (tail > 0) memcpy(op, lit, tail);
+    return true;
+}
+
+/* Byte shuffle controls for axz_rs_expand32: for mask byte k, lane j takes source byte
+   popcount(k below bit j) when bit j is set and is zeroed otherwise. The _hi table adds 8 to every index,
+   for the upper half of a 128-bit lane. */
+static const uint64_t axz_rs_shuf_lo[256] = {
+    0x8080808080808080ull, 0x8080808080808000ull, 0x8080808080800080ull, 0x8080808080800100ull,
+    0x8080808080008080ull, 0x8080808080018000ull, 0x8080808080010080ull, 0x8080808080020100ull,
+    0x8080808000808080ull, 0x8080808001808000ull, 0x8080808001800080ull, 0x8080808002800100ull,
+    0x8080808001008080ull, 0x8080808002018000ull, 0x8080808002010080ull, 0x8080808003020100ull,
+    0x8080800080808080ull, 0x8080800180808000ull, 0x8080800180800080ull, 0x8080800280800100ull,
+    0x8080800180008080ull, 0x8080800280018000ull, 0x8080800280010080ull, 0x8080800380020100ull,
+    0x8080800100808080ull, 0x8080800201808000ull, 0x8080800201800080ull, 0x8080800302800100ull,
+    0x8080800201008080ull, 0x8080800302018000ull, 0x8080800302010080ull, 0x8080800403020100ull,
+    0x8080008080808080ull, 0x8080018080808000ull, 0x8080018080800080ull, 0x8080028080800100ull,
+    0x8080018080008080ull, 0x8080028080018000ull, 0x8080028080010080ull, 0x8080038080020100ull,
+    0x8080018000808080ull, 0x8080028001808000ull, 0x8080028001800080ull, 0x8080038002800100ull,
+    0x8080028001008080ull, 0x8080038002018000ull, 0x8080038002010080ull, 0x8080048003020100ull,
+    0x8080010080808080ull, 0x8080020180808000ull, 0x8080020180800080ull, 0x8080030280800100ull,
+    0x8080020180008080ull, 0x8080030280018000ull, 0x8080030280010080ull, 0x8080040380020100ull,
+    0x8080020100808080ull, 0x8080030201808000ull, 0x8080030201800080ull, 0x8080040302800100ull,
+    0x8080030201008080ull, 0x8080040302018000ull, 0x8080040302010080ull, 0x8080050403020100ull,
+    0x8000808080808080ull, 0x8001808080808000ull, 0x8001808080800080ull, 0x8002808080800100ull,
+    0x8001808080008080ull, 0x8002808080018000ull, 0x8002808080010080ull, 0x8003808080020100ull,
+    0x8001808000808080ull, 0x8002808001808000ull, 0x8002808001800080ull, 0x8003808002800100ull,
+    0x8002808001008080ull, 0x8003808002018000ull, 0x8003808002010080ull, 0x8004808003020100ull,
+    0x8001800080808080ull, 0x8002800180808000ull, 0x8002800180800080ull, 0x8003800280800100ull,
+    0x8002800180008080ull, 0x8003800280018000ull, 0x8003800280010080ull, 0x8004800380020100ull,
+    0x8002800100808080ull, 0x8003800201808000ull, 0x8003800201800080ull, 0x8004800302800100ull,
+    0x8003800201008080ull, 0x8004800302018000ull, 0x8004800302010080ull, 0x8005800403020100ull,
+    0x8001008080808080ull, 0x8002018080808000ull, 0x8002018080800080ull, 0x8003028080800100ull,
+    0x8002018080008080ull, 0x8003028080018000ull, 0x8003028080010080ull, 0x8004038080020100ull,
+    0x8002018000808080ull, 0x8003028001808000ull, 0x8003028001800080ull, 0x8004038002800100ull,
+    0x8003028001008080ull, 0x8004038002018000ull, 0x8004038002010080ull, 0x8005048003020100ull,
+    0x8002010080808080ull, 0x8003020180808000ull, 0x8003020180800080ull, 0x8004030280800100ull,
+    0x8003020180008080ull, 0x8004030280018000ull, 0x8004030280010080ull, 0x8005040380020100ull,
+    0x8003020100808080ull, 0x8004030201808000ull, 0x8004030201800080ull, 0x8005040302800100ull,
+    0x8004030201008080ull, 0x8005040302018000ull, 0x8005040302010080ull, 0x8006050403020100ull,
+    0x0080808080808080ull, 0x0180808080808000ull, 0x0180808080800080ull, 0x0280808080800100ull,
+    0x0180808080008080ull, 0x0280808080018000ull, 0x0280808080010080ull, 0x0380808080020100ull,
+    0x0180808000808080ull, 0x0280808001808000ull, 0x0280808001800080ull, 0x0380808002800100ull,
+    0x0280808001008080ull, 0x0380808002018000ull, 0x0380808002010080ull, 0x0480808003020100ull,
+    0x0180800080808080ull, 0x0280800180808000ull, 0x0280800180800080ull, 0x0380800280800100ull,
+    0x0280800180008080ull, 0x0380800280018000ull, 0x0380800280010080ull, 0x0480800380020100ull,
+    0x0280800100808080ull, 0x0380800201808000ull, 0x0380800201800080ull, 0x0480800302800100ull,
+    0x0380800201008080ull, 0x0480800302018000ull, 0x0480800302010080ull, 0x0580800403020100ull,
+    0x0180008080808080ull, 0x0280018080808000ull, 0x0280018080800080ull, 0x0380028080800100ull,
+    0x0280018080008080ull, 0x0380028080018000ull, 0x0380028080010080ull, 0x0480038080020100ull,
+    0x0280018000808080ull, 0x0380028001808000ull, 0x0380028001800080ull, 0x0480038002800100ull,
+    0x0380028001008080ull, 0x0480038002018000ull, 0x0480038002010080ull, 0x0580048003020100ull,
+    0x0280010080808080ull, 0x0380020180808000ull, 0x0380020180800080ull, 0x0480030280800100ull,
+    0x0380020180008080ull, 0x0480030280018000ull, 0x0480030280010080ull, 0x0580040380020100ull,
+    0x0380020100808080ull, 0x0480030201808000ull, 0x0480030201800080ull, 0x0580040302800100ull,
+    0x0480030201008080ull, 0x0580040302018000ull, 0x0580040302010080ull, 0x0680050403020100ull,
+    0x0100808080808080ull, 0x0201808080808000ull, 0x0201808080800080ull, 0x0302808080800100ull,
+    0x0201808080008080ull, 0x0302808080018000ull, 0x0302808080010080ull, 0x0403808080020100ull,
+    0x0201808000808080ull, 0x0302808001808000ull, 0x0302808001800080ull, 0x0403808002800100ull,
+    0x0302808001008080ull, 0x0403808002018000ull, 0x0403808002010080ull, 0x0504808003020100ull,
+    0x0201800080808080ull, 0x0302800180808000ull, 0x0302800180800080ull, 0x0403800280800100ull,
+    0x0302800180008080ull, 0x0403800280018000ull, 0x0403800280010080ull, 0x0504800380020100ull,
+    0x0302800100808080ull, 0x0403800201808000ull, 0x0403800201800080ull, 0x0504800302800100ull,
+    0x0403800201008080ull, 0x0504800302018000ull, 0x0504800302010080ull, 0x0605800403020100ull,
+    0x0201008080808080ull, 0x0302018080808000ull, 0x0302018080800080ull, 0x0403028080800100ull,
+    0x0302018080008080ull, 0x0403028080018000ull, 0x0403028080010080ull, 0x0504038080020100ull,
+    0x0302018000808080ull, 0x0403028001808000ull, 0x0403028001800080ull, 0x0504038002800100ull,
+    0x0403028001008080ull, 0x0504038002018000ull, 0x0504038002010080ull, 0x0605048003020100ull,
+    0x0302010080808080ull, 0x0403020180808000ull, 0x0403020180800080ull, 0x0504030280800100ull,
+    0x0403020180008080ull, 0x0504030280018000ull, 0x0504030280010080ull, 0x0605040380020100ull,
+    0x0403020100808080ull, 0x0504030201808000ull, 0x0504030201800080ull, 0x0605040302800100ull,
+    0x0504030201008080ull, 0x0605040302018000ull, 0x0605040302010080ull, 0x0706050403020100ull
+};
+static const uint64_t axz_rs_shuf_hi[256] = {
+    0x8080808080808080ull, 0x8080808080808008ull, 0x8080808080800880ull, 0x8080808080800908ull,
+    0x8080808080088080ull, 0x8080808080098008ull, 0x8080808080090880ull, 0x80808080800A0908ull,
+    0x8080808008808080ull, 0x8080808009808008ull, 0x8080808009800880ull, 0x808080800A800908ull,
+    0x8080808009088080ull, 0x808080800A098008ull, 0x808080800A090880ull, 0x808080800B0A0908ull,
+    0x8080800880808080ull, 0x8080800980808008ull, 0x8080800980800880ull, 0x8080800A80800908ull,
+    0x8080800980088080ull, 0x8080800A80098008ull, 0x8080800A80090880ull, 0x8080800B800A0908ull,
+    0x8080800908808080ull, 0x8080800A09808008ull, 0x8080800A09800880ull, 0x8080800B0A800908ull,
+    0x8080800A09088080ull, 0x8080800B0A098008ull, 0x8080800B0A090880ull, 0x8080800C0B0A0908ull,
+    0x8080088080808080ull, 0x8080098080808008ull, 0x8080098080800880ull, 0x80800A8080800908ull,
+    0x8080098080088080ull, 0x80800A8080098008ull, 0x80800A8080090880ull, 0x80800B80800A0908ull,
+    0x8080098008808080ull, 0x80800A8009808008ull, 0x80800A8009800880ull, 0x80800B800A800908ull,
+    0x80800A8009088080ull, 0x80800B800A098008ull, 0x80800B800A090880ull, 0x80800C800B0A0908ull,
+    0x8080090880808080ull, 0x80800A0980808008ull, 0x80800A0980800880ull, 0x80800B0A80800908ull,
+    0x80800A0980088080ull, 0x80800B0A80098008ull, 0x80800B0A80090880ull, 0x80800C0B800A0908ull,
+    0x80800A0908808080ull, 0x80800B0A09808008ull, 0x80800B0A09800880ull, 0x80800C0B0A800908ull,
+    0x80800B0A09088080ull, 0x80800C0B0A098008ull, 0x80800C0B0A090880ull, 0x80800D0C0B0A0908ull,
+    0x8008808080808080ull, 0x8009808080808008ull, 0x8009808080800880ull, 0x800A808080800908ull,
+    0x8009808080088080ull, 0x800A808080098008ull, 0x800A808080090880ull, 0x800B8080800A0908ull,
+    0x8009808008808080ull, 0x800A808009808008ull, 0x800A808009800880ull, 0x800B80800A800908ull,
+    0x800A808009088080ull, 0x800B80800A098008ull, 0x800B80800A090880ull, 0x800C80800B0A0908ull,
+    0x8009800880808080ull, 0x800A800980808008ull, 0x800A800980800880ull, 0x800B800A80800908ull,
+    0x800A800980088080ull, 0x800B800A80098008ull, 0x800B800A80090880ull, 0x800C800B800A0908ull,
+    0x800A800908808080ull, 0x800B800A09808008ull, 0x800B800A09800880ull, 0x800C800B0A800908ull,
+    0x800B800A09088080ull, 0x800C800B0A098008ull, 0x800C800B0A090880ull, 0x800D800C0B0A0908ull,
+    0x8009088080808080ull, 0x800A098080808008ull, 0x800A098080800880ull, 0x800B0A8080800908ull,
+    0x800A098080088080ull, 0x800B0A8080098008ull, 0x800B0A8080090880ull, 0x800C0B80800A0908ull,
+    0x800A098008808080ull, 0x800B0A8009808008ull, 0x800B0A8009800880ull, 0x800C0B800A800908ull,
+    0x800B0A8009088080ull, 0x800C0B800A098008ull, 0x800C0B800A090880ull, 0x800D0C800B0A0908ull,
+    0x800A090880808080ull, 0x800B0A0980808008ull, 0x800B0A0980800880ull, 0x800C0B0A80800908ull,
+    0x800B0A0980088080ull, 0x800C0B0A80098008ull, 0x800C0B0A80090880ull, 0x800D0C0B800A0908ull,
+    0x800B0A0908808080ull, 0x800C0B0A09808008ull, 0x800C0B0A09800880ull, 0x800D0C0B0A800908ull,
+    0x800C0B0A09088080ull, 0x800D0C0B0A098008ull, 0x800D0C0B0A090880ull, 0x800E0D0C0B0A0908ull,
+    0x0880808080808080ull, 0x0980808080808008ull, 0x0980808080800880ull, 0x0A80808080800908ull,
+    0x0980808080088080ull, 0x0A80808080098008ull, 0x0A80808080090880ull, 0x0B808080800A0908ull,
+    0x0980808008808080ull, 0x0A80808009808008ull, 0x0A80808009800880ull, 0x0B8080800A800908ull,
+    0x0A80808009088080ull, 0x0B8080800A098008ull, 0x0B8080800A090880ull, 0x0C8080800B0A0908ull,
+    0x0980800880808080ull, 0x0A80800980808008ull, 0x0A80800980800880ull, 0x0B80800A80800908ull,
+    0x0A80800980088080ull, 0x0B80800A80098008ull, 0x0B80800A80090880ull, 0x0C80800B800A0908ull,
+    0x0A80800908808080ull, 0x0B80800A09808008ull, 0x0B80800A09800880ull, 0x0C80800B0A800908ull,
+    0x0B80800A09088080ull, 0x0C80800B0A098008ull, 0x0C80800B0A090880ull, 0x0D80800C0B0A0908ull,
+    0x0980088080808080ull, 0x0A80098080808008ull, 0x0A80098080800880ull, 0x0B800A8080800908ull,
+    0x0A80098080088080ull, 0x0B800A8080098008ull, 0x0B800A8080090880ull, 0x0C800B80800A0908ull,
+    0x0A80098008808080ull, 0x0B800A8009808008ull, 0x0B800A8009800880ull, 0x0C800B800A800908ull,
+    0x0B800A8009088080ull, 0x0C800B800A098008ull, 0x0C800B800A090880ull, 0x0D800C800B0A0908ull,
+    0x0A80090880808080ull, 0x0B800A0980808008ull, 0x0B800A0980800880ull, 0x0C800B0A80800908ull,
+    0x0B800A0980088080ull, 0x0C800B0A80098008ull, 0x0C800B0A80090880ull, 0x0D800C0B800A0908ull,
+    0x0B800A0908808080ull, 0x0C800B0A09808008ull, 0x0C800B0A09800880ull, 0x0D800C0B0A800908ull,
+    0x0C800B0A09088080ull, 0x0D800C0B0A098008ull, 0x0D800C0B0A090880ull, 0x0E800D0C0B0A0908ull,
+    0x0908808080808080ull, 0x0A09808080808008ull, 0x0A09808080800880ull, 0x0B0A808080800908ull,
+    0x0A09808080088080ull, 0x0B0A808080098008ull, 0x0B0A808080090880ull, 0x0C0B8080800A0908ull,
+    0x0A09808008808080ull, 0x0B0A808009808008ull, 0x0B0A808009800880ull, 0x0C0B80800A800908ull,
+    0x0B0A808009088080ull, 0x0C0B80800A098008ull, 0x0C0B80800A090880ull, 0x0D0C80800B0A0908ull,
+    0x0A09800880808080ull, 0x0B0A800980808008ull, 0x0B0A800980800880ull, 0x0C0B800A80800908ull,
+    0x0B0A800980088080ull, 0x0C0B800A80098008ull, 0x0C0B800A80090880ull, 0x0D0C800B800A0908ull,
+    0x0B0A800908808080ull, 0x0C0B800A09808008ull, 0x0C0B800A09800880ull, 0x0D0C800B0A800908ull,
+    0x0C0B800A09088080ull, 0x0D0C800B0A098008ull, 0x0D0C800B0A090880ull, 0x0E0D800C0B0A0908ull,
+    0x0A09088080808080ull, 0x0B0A098080808008ull, 0x0B0A098080800880ull, 0x0C0B0A8080800908ull,
+    0x0B0A098080088080ull, 0x0C0B0A8080098008ull, 0x0C0B0A8080090880ull, 0x0D0C0B80800A0908ull,
+    0x0B0A098008808080ull, 0x0C0B0A8009808008ull, 0x0C0B0A8009800880ull, 0x0D0C0B800A800908ull,
+    0x0C0B0A8009088080ull, 0x0D0C0B800A098008ull, 0x0D0C0B800A090880ull, 0x0E0D0C800B0A0908ull,
+    0x0B0A090880808080ull, 0x0C0B0A0980808008ull, 0x0C0B0A0980800880ull, 0x0D0C0B0A80800908ull,
+    0x0C0B0A0980088080ull, 0x0D0C0B0A80098008ull, 0x0D0C0B0A80090880ull, 0x0E0D0C0B800A0908ull,
+    0x0C0B0A0908808080ull, 0x0D0C0B0A09808008ull, 0x0D0C0B0A09800880ull, 0x0E0D0C0B0A800908ull,
+    0x0D0C0B0A09088080ull, 0x0E0D0C0B0A098008ull, 0x0E0D0C0B0A090880ull, 0x0F0E0D0C0B0A0908ull
+};
+/* Place the next popcount(mask) bytes of *pp at the set bit positions of mask (32 lanes), zero elsewhere. */
+AXZ_TARGET_AVX2 AXZ_INLINE
+__m256i axz_rs_expand32(const uint8_t **pp, uint32_t mask) {
+    const uint8_t *p = *pp;
+    uint32_t k0 = mask & 0xFFu, k1 = (mask >> 8) & 0xFFu, k2 = (mask >> 16) & 0xFFu, k3 = mask >> 24;
+    size_t c0 = (size_t)_mm_popcnt_u32(k0);
+    size_t c1 = c0 + (size_t)_mm_popcnt_u32(k1);
+    size_t c2 = c1 + (size_t)_mm_popcnt_u32(k2);
+    uint64_t e0, e1, e2, e3;
+    memcpy(&e0, p, 8); memcpy(&e1, p + c0, 8); memcpy(&e2, p + c1, 8); memcpy(&e3, p + c2, 8);
+    *pp = p + c2 + (size_t)_mm_popcnt_u32(k3);
+    __m256i in = _mm256_set_epi64x((long long)e3, (long long)e2, (long long)e1, (long long)e0);
+    __m256i sh = _mm256_set_epi64x((long long)axz_rs_shuf_hi[k3], (long long)axz_rs_shuf_lo[k2],
+                                   (long long)axz_rs_shuf_hi[k1], (long long)axz_rs_shuf_lo[k0]);
+    return _mm256_shuffle_epi8(in, sh);
+}
+
+/* Resolve 32 sequences with SIMD. Returns 1 on success, 0 if the group must take the exact scalar path
+   (nothing consumed). Distances are checked against the output position BEFORE the group, which is a
+   sufficient condition; a group that fails it is re-checked exactly by the scalar path. */
+AXZ_TARGET_AVX2 AXZ_INLINE
+int axz_rs_group32(axz_rs_state_t *st, uint8_t *L, uint8_t *M, uint32_t *O, const bool has_far, const bool bigfar) {
+    const __m256i nib = _mm256_set1_epi8(0x0F);
+    __m256i T  = _mm256_loadu_si256((const __m256i *)st->tok);
+    __m256i Ln = _mm256_and_si256(_mm256_srli_epi16(T, 4), nib);
+    __m256i Mn = _mm256_and_si256(T, nib);
+    uint32_t mle = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(Ln, nib));
+    uint32_t mme = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(Mn, nib));
+
+    const uint8_t *el = st->ext_l, *em = st->ext_m, *eo = st->ext_off;
+    if ((size_t)(st->ext_l_end - el) < (size_t)_mm_popcnt_u32(mle)) return 0;
+    if ((size_t)(st->ext_m_end - em) < (size_t)_mm_popcnt_u32(mme)) return 0;
+    __m256i EL = axz_rs_expand32(&el, mle);
+    __m256i EM = axz_rs_expand32(&em, mme);
+    __m256i emax = _mm256_max_epu8(EL, EM);
+    const __m256i lim = _mm256_set1_epi8((char)AXZ_RS_EXT_MAX);
+    if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(emax, lim), emax)) != 0) return 0;
+
+    __m256i L8 = _mm256_add_epi8(Ln, EL);
+    __m256i M8 = _mm256_add_epi8(_mm256_add_epi8(Mn, _mm256_set1_epi8((char)st->min_match)), EM);
+
+    /* group totals: literal budget and output size */
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i sl = _mm256_sad_epu8(L8, zero), sm = _mm256_sad_epu8(M8, zero);
+    __m128i sl2 = _mm_add_epi64(_mm256_castsi256_si128(sl), _mm256_extracti128_si256(sl, 1));
+    __m128i sm2 = _mm_add_epi64(_mm256_castsi256_si128(sm), _mm256_extracti128_si256(sm, 1));
+    uint32_t lsum = (uint32_t)(_mm_cvtsi128_si64(sl2) + _mm_extract_epi64(sl2, 1));
+    uint32_t msum = (uint32_t)(_mm_cvtsi128_si64(sm2) + _mm_extract_epi64(sm2, 1));
+    if (lsum > st->lit_cnt - st->lit_used) return 0;
+    if (lsum + msum > st->raw_size - st->pos) return 0;
+
+    /* distances */
+    __m256i OA = _mm256_loadu_si256((const __m256i *)st->off);
+    __m256i OB = _mm256_loadu_si256((const __m256i *)(st->off + 32));
+    const uint32_t bound = st->pos + st->hist;                 /* readable bytes before this group */
+    const uint32_t near_limit = bigfar ? AXZ_BIGFAR_NEAR_LIMIT : AXZ_PEAK_NEAR_LIMIT;
+    const __m256i nl = _mm256_set1_epi16((short)near_limit);
+    __m256i fa = _mm256_cmpeq_epi16(_mm256_max_epu16(OA, nl), OA);
+    __m256i fb = _mm256_cmpeq_epi16(_mm256_max_epu16(OB, nl), OB);
+    uint32_t mfar = (uint32_t)_mm256_movemask_epi8(_mm256_permute4x64_epi64(_mm256_packs_epi16(fa, fb), 0xD8));
+    if (!has_far && mfar != 0) return 0;
+    {
+        /* near codes must be 1..bound; far codes are checked one by one below */
+        const __m256i bv = _mm256_set1_epi16((short)(bound < 0xFFFFu ? bound : 0xFFFFu));
+        __m256i oka = _mm256_or_si256(_mm256_cmpeq_epi16(_mm256_max_epu16(OA, bv), bv), fa);
+        __m256i okb = _mm256_or_si256(_mm256_cmpeq_epi16(_mm256_max_epu16(OB, bv), bv), fb);
+        /* every code must be >= min_dist (1 or 32); far codes are far above both */
+        const __m256i mdv = _mm256_set1_epi16((short)st->min_dist);
+        __m256i lowa = _mm256_cmpeq_epi16(_mm256_max_epu16(OA, mdv), OA);
+        __m256i lowb = _mm256_cmpeq_epi16(_mm256_max_epu16(OB, mdv), OB);
+        if (_mm256_movemask_epi8(_mm256_and_si256(_mm256_and_si256(oka, okb), _mm256_and_si256(lowa, lowb))) != -1) return 0;
+    }
+    if (mfar == 0) {
+        _mm256_storeu_si256((__m256i *)(O +  0), _mm256_cvtepu16_epi32(_mm256_castsi256_si128(OA)));
+        _mm256_storeu_si256((__m256i *)(O +  8), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(OA, 1)));
+        _mm256_storeu_si256((__m256i *)(O + 16), _mm256_cvtepu16_epi32(_mm256_castsi256_si128(OB)));
+        _mm256_storeu_si256((__m256i *)(O + 24), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(OB, 1)));
+    } else {
+        /* far codes: spread the far bytes to their lanes, rebuild 32-bit distances, check them against bound */
+        if ((size_t)(st->ext_off_end - eo) < (size_t)_mm_popcnt_u32(mfar)) return 0;
+        __m256i EX = axz_rs_expand32(&eo, mfar);
+        __m256i EXB = _mm256_setzero_si256();
+        const uint8_t *eb = st->ext_b;
+        uint32_t mb = 0;
+        if (bigfar) {
+            const __m256i nl2 = _mm256_set1_epi16((short)AXZ_PEAK_NEAR_LIMIT);
+            __m256i ga = _mm256_cmpeq_epi16(_mm256_max_epu16(OA, nl2), OA);
+            __m256i gb = _mm256_cmpeq_epi16(_mm256_max_epu16(OB, nl2), OB);
+            mb = (uint32_t)_mm256_movemask_epi8(_mm256_permute4x64_epi64(_mm256_packs_epi16(ga, gb), 0xD8));
+            if (mb != 0) {   /* far codes are rare: most groups skip the second plane entirely */
+                if ((size_t)(st->ext_b_end - eb) < (size_t)_mm_popcnt_u32(mb)) return 0;
+                EXB = axz_rs_expand32(&eb, mb);
+            }
+        }
+        const __m256i nlm1  = _mm256_set1_epi32((int)near_limit - 1);
+        const __m256i fmask = _mm256_set1_epi32((int)AXZ_FAR_MASK);
+        const __m256i bnd   = _mm256_set1_epi32((int)bound);
+        __m128i ex_lo = _mm256_castsi256_si128(EX), ex_hi = _mm256_extracti128_si256(EX, 1);
+        __m256i o0 = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(OA));
+        __m256i o1 = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(OA, 1));
+        __m256i o2 = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(OB));
+        __m256i o3 = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(OB, 1));
+        __m256i x0 = _mm256_cvtepu8_epi32(ex_lo);
+        __m256i x1 = _mm256_cvtepu8_epi32(_mm_srli_si128(ex_lo, 8));
+        __m256i x2 = _mm256_cvtepu8_epi32(ex_hi);
+        __m256i x3 = _mm256_cvtepu8_epi32(_mm_srli_si128(ex_hi, 8));
+        if (bigfar && mb != 0) {
+            __m128i eb_lo = _mm256_castsi256_si128(EXB), eb_hi = _mm256_extracti128_si256(EXB, 1);
+            x0 = _mm256_or_si256(x0, _mm256_slli_epi32(_mm256_cvtepu8_epi32(eb_lo), 8));
+            x1 = _mm256_or_si256(x1, _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(eb_lo, 8)), 8));
+            x2 = _mm256_or_si256(x2, _mm256_slli_epi32(_mm256_cvtepu8_epi32(eb_hi), 8));
+            x3 = _mm256_or_si256(x3, _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(eb_hi, 8)), 8));
+        }
+        __m256i bad = _mm256_setzero_si256();
+#define AXZ_RS_FAR(o, x) do { \
+            __m256i isf = _mm256_cmpgt_epi32(o, nlm1); \
+            __m256i far = _mm256_or_si256(_mm256_and_si256(o, fmask), _mm256_slli_epi32(x, (int)AXZ_FAR_SHIFT)); \
+            o = _mm256_blendv_epi8(o, far, isf); \
+            bad = _mm256_or_si256(bad, _mm256_or_si256(_mm256_cmpgt_epi32(o, bnd), _mm256_cmpeq_epi32(o, zero))); \
+        } while (0)
+        AXZ_RS_FAR(o0, x0); AXZ_RS_FAR(o1, x1); AXZ_RS_FAR(o2, x2); AXZ_RS_FAR(o3, x3);
+#undef AXZ_RS_FAR
+        if (_mm256_movemask_epi8(bad) != 0) return 0;
+        _mm256_storeu_si256((__m256i *)(O +  0), o0);
+        _mm256_storeu_si256((__m256i *)(O +  8), o1);
+        _mm256_storeu_si256((__m256i *)(O + 16), o2);
+        _mm256_storeu_si256((__m256i *)(O + 24), o3);
+#ifdef AXZ_RS_PREFETCH
+        if (bigfar && mb != 0) {
+            /* Fetch far sources (512 KiB or more back) a block before the copy loop needs them.
+               The start of match k is base + (l0+m0 + ... + lk+mk) - mk, from a vector prefix sum. */
+            const __m128i w7 = _mm_set1_epi16(0x0F0E);
+            __m256i s0 = _mm256_add_epi16(_mm256_cvtepu8_epi16(_mm256_castsi256_si128(L8)),
+                                          _mm256_cvtepu8_epi16(_mm256_castsi256_si128(M8)));
+            __m256i s1 = _mm256_add_epi16(_mm256_cvtepu8_epi16(_mm256_extracti128_si256(L8, 1)),
+                                          _mm256_cvtepu8_epi16(_mm256_extracti128_si256(M8, 1)));
+#define AXZ_RS_PFX(x) do { \
+                x = _mm256_add_epi16(x, _mm256_slli_si256(x, 2)); \
+                x = _mm256_add_epi16(x, _mm256_slli_si256(x, 4)); \
+                x = _mm256_add_epi16(x, _mm256_slli_si256(x, 8)); \
+                x = _mm256_add_epi16(x, _mm256_inserti128_si256(_mm256_setzero_si256(), \
+                        _mm_shuffle_epi8(_mm256_castsi256_si128(x), w7), 1)); \
+            } while (0)
+            AXZ_RS_PFX(s0); AXZ_RS_PFX(s1);
+#undef AXZ_RS_PFX
+            s1 = _mm256_add_epi16(s1, _mm256_broadcastsi128_si256(_mm_shuffle_epi8(_mm256_extracti128_si256(s0, 1), w7)));
+            uint16_t pre[33]; uint8_t mm[33]; uint32_t oo[33];
+            _mm256_storeu_si256((__m256i *)pre, s0);
+            _mm256_storeu_si256((__m256i *)(pre + 16), s1);
+            _mm256_storeu_si256((__m256i *)mm, M8);
+            _mm256_storeu_si256((__m256i *)(oo +  0), o0);
+            _mm256_storeu_si256((__m256i *)(oo +  8), o1);
+            _mm256_storeu_si256((__m256i *)(oo + 16), o2);
+            _mm256_storeu_si256((__m256i *)(oo + 24), o3);
+            pre[32] = 0; mm[32] = 0; oo[32] = 0;       /* index 32 = "no more far entries": fetches the output position */
+            const uint8_t *base = st->dst + st->pos;
+            uint32_t fm = mb;
+            for (int j = 0; j < AXZ_RS_PF_FIXED; j++) {
+                uint32_t k = (uint32_t)_tzcnt_u32(fm);
+                fm = _blsr_u32(fm);
+                const uint8_t *a = base + pre[k] - mm[k] - oo[k];
+                _mm_prefetch((const char *)a, _MM_HINT_T0);
+                _mm_prefetch((const char *)(a + 31), _MM_HINT_T0);
+            }
+            while (fm != 0) {
+                uint32_t k = (uint32_t)_tzcnt_u32(fm);
+                fm = _blsr_u32(fm);
+                const uint8_t *a = base + pre[k] - mm[k] - oo[k];
+                _mm_prefetch((const char *)a, _MM_HINT_T0);
+                _mm_prefetch((const char *)(a + 31), _MM_HINT_T0);
+            }
+        }
+#endif
+        st->ext_b = eb;
+    }
+
+    _mm256_storeu_si256((__m256i *)L, L8);
+    _mm256_storeu_si256((__m256i *)M, M8);
+    st->tok += 32; st->off += 64;
+    st->ext_l = el; st->ext_m = em; st->ext_off = eo;
+    st->lit_used += lsum;
+    st->pos += lsum + msum;
+    return 1;
+}
+
+AXZ_TARGET_AVX2 AXZ_INLINE
+bool axz_peak_decode_resolved_impl(
+    const uint8_t *tok_p, uint32_t tok_cnt, const uint8_t *off_p,
+    const uint8_t *lit_p, uint32_t lit_cnt,
+    const uint8_t *ext_l, const uint8_t *ext_l_end,
+    const uint8_t *ext_m, const uint8_t *ext_m_end,
+    const uint8_t *ext_off, const uint8_t *ext_off_end,
+    uint8_t *dst, const uint8_t *dst_base, uint32_t raw_size, uint32_t min_match, const bool has_far,
+    const bool min32, const bool bigfar
+) {
+    axz_rs_state_t st;
+    st.tok = tok_p; st.tok_end = tok_p + tok_cnt; st.off = off_p;
+    st.ext_l = ext_l; st.ext_l_end = ext_l_end;
+    st.ext_m = ext_m; st.ext_m_end = ext_m_end;
+    st.ext_off = ext_off; st.ext_off_end = ext_off_end;
+    st.pos = 0; st.lit_used = 0; st.hist = (uint32_t)(dst - dst_base);
+    st.raw_size = raw_size; st.lit_cnt = lit_cnt; st.min_match = min_match;
+    st.min_dist = min32 ? 32u : 1u;
+    st.bigfar = bigfar;
+    st.dst = dst;
+    st.near_limit = bigfar ? AXZ_BIGFAR_NEAR_LIMIT : AXZ_PEAK_NEAR_LIMIT;
+    st.ext_b = ext_off_end; st.ext_b_end = ext_off_end;
+    if (bigfar && has_far) {
+        /* [u32 nA][plane A: nA bytes][plane B: the rest] */
+        if ((size_t)(ext_off_end - ext_off) < 4u) return false;
+        uint32_t na = axz_load_u32(ext_off);
+        if ((size_t)na > (size_t)(ext_off_end - ext_off) - 4u) return false;
+        st.ext_off = ext_off + 4u; st.ext_off_end = st.ext_off + na;
+        st.ext_b = st.ext_off_end; st.ext_b_end = ext_off_end;
+    }
+
+    uint8_t  L[AXZ_RS_BLOCK + 32], M[AXZ_RS_BLOCK + 32];
+    uint32_t O[AXZ_RS_BLOCK + 32];
+    uint32_t big[2u * AXZ_RS_BLOCK + 2u];
+
+    uint8_t *op = dst;
+    const uint8_t *lit = lit_p;
+    const uint32_t fast_limit = raw_size > AXZ_RS_MARGIN ? raw_size - AXZ_RS_MARGIN : 0u;
+
+    while (st.tok < st.tok_end) {
+        /* ---- phase 1: resolve up to AXZ_RS_BLOCK sequences ---- */
+        uint32_t n = 0, nbig = 0;
+        uint32_t pos0 = st.pos;
+        while (n < AXZ_RS_BLOCK && st.tok < st.tok_end) {
+            if ((size_t)(st.tok_end - st.tok) >= 32u) {
+                int r = axz_rs_group32(&st, L + n, M + n, O + n, has_far, bigfar);
+#ifdef AXZ_DBG_STATS
+                axz_dbg_c[14 + (r > 0)]++;
+#endif
+                if (r > 0) { n += 32u; continue; }
+                for (uint32_t k = 0; k < 32u; k++) {
+                    if (!axz_rs_one(&st, L + n, M + n, O + n, big, &nbig)) return false;
+                    n++;
+                }
+            } else {
+                if (!axz_rs_one(&st, L + n, M + n, O + n, big, &nbig)) return false;
+                n++;
+            }
+        }
+
+        /* ---- phase 2: copies. Sequences that end at or before fast_limit may over-write by 32 bytes. ---- */
+        uint32_t i = 0, bi = 0;
+        uint32_t pos = pos0;
+        uint32_t nf = 0;                 /* leading sequences that may use over-writing copies */
+        if (st.pos <= fast_limit) {
+            nf = n; pos = st.pos;
+        } else {
+            uint32_t sb = 0;
+            while (nf < n) {
+                uint32_t l = L[nf], m = M[nf], b2 = sb;
+                if (l == AXZ_RS_BIG) l = big[b2++];
+                if (m == AXZ_RS_BIG) m = big[b2++];
+                if (pos + l + m > fast_limit) break;
+                pos += l + m; sb = b2; nf++;
+            }
+        }
+#ifdef AXZ_RS_MEASURE_RESOLVE_ONLY
+        if (1) { op = dst + st.pos; lit = lit_p + st.lit_used; continue; }
+#endif
+        {
+            for (; i < nf; i++) {
+                size_t l = L[i], m = M[i], o = O[i];
+#ifdef AXZ_RS_LIT16
+                _mm_storeu_si128((__m128i *)op, _mm_loadu_si128((const __m128i *)lit));
+                if (AXZ_UNLIKELY((l > 16u) | (m > 32u))) {
+                    _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)lit));
+#elif defined(AXZ_RS_MATCH64)
+                _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)lit));
+                if (AXZ_UNLIKELY((l > 32u) | (m > 64u) | (!min32 & (o < 32u)))) {
+#else
+                _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)lit));
+                if (AXZ_UNLIKELY((l | m) > 32u)) {
+#endif
+                    if (l == AXZ_RS_BIG) l = big[bi++];
+                    if (m == AXZ_RS_BIG) m = big[bi++];
+                    if (l > 32u) axz_wild_copy_32_from32(op, lit, l);
+                    op += l; lit += l;
+                    const uint8_t *msrc = op - o;
+                    if (min32 || o >= 32u) {
+                        _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)msrc));
+                        _mm256_storeu_si256((__m256i *)(op + 32), _mm256_loadu_si256((const __m256i *)(msrc + 32)));
+                        if (m > 64u) axz_wild_copy_32_from32(op + 32, msrc + 32, m - 32u);
+                    } else if (o >= 16u) {
+                        _mm_storeu_si128((__m128i *)op, _mm_loadu_si128((const __m128i *)msrc));
+                        if (m > 16u) axz_wild_copy_16_from16(op, msrc, m);
+                    } else {
+                        axz_copy_overlap_fast_avx2(op, msrc, o, m);
+                    }
+                    op += m;
+                    continue;
+                }
+                op += l; lit += l;
+#ifdef AXZ_RS_MEASURE_NODEP
+                const uint8_t *msrc = dst_base + (o & 4095u);   /* measurement only: no store-to-load dependency */
+#else
+                const uint8_t *msrc = op - o;
+#endif
+#ifdef AXZ_RS_MATCH64
+                _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)msrc));
+                _mm256_storeu_si256((__m256i *)(op + 32), _mm256_loadu_si256((const __m256i *)(msrc + 32)));
+#else
+                if (min32 || AXZ_LIKELY(o >= 32u)) {
+                    _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)msrc));
+                } else if (o >= 16u) {
+                    _mm_storeu_si128((__m128i *)op,        _mm_loadu_si128((const __m128i *)msrc));
+                    _mm_storeu_si128((__m128i *)(op + 16), _mm_loadu_si128((const __m128i *)(msrc + 16)));
+                } else {
+                    axz_copy_overlap_fast_avx2(op, msrc, o, m);
+                }
+#endif
+                op += m;
+            }
+        }
+        {
+            /* exact copies: end of chunk, or a block holding very long lengths */
+            for (; i < n; i++) {
+                size_t l = L[i], m = M[i], o = O[i];
+                if (l == AXZ_RS_BIG) l = big[bi++];
+                if (m == AXZ_RS_BIG) m = big[bi++];
+                bool wild = (pos + l + m <= fast_limit);
+                if (wild && l <= 32u) {
+                    _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)lit));
+                } else {
+                    memcpy(op, lit, l);
+                }
+                op += l; lit += l;
+                const uint8_t *msrc = op - o;
+                if (o >= m) {
+                    memcpy(op, msrc, m);
+                } else if (wild && o >= 32u) {
+                    _mm256_storeu_si256((__m256i *)op, _mm256_loadu_si256((const __m256i *)msrc));
+                    if (m > 32u) axz_wild_copy_32_from32(op, msrc, m);
+                } else {
+                    for (size_t k = 0; k < m; k++) op[k] = msrc[k];
+                }
+                op += m;
+                pos += (uint32_t)(l + m);
+            }
+        }
+    }
+
+    if (st.ext_l != st.ext_l_end || st.ext_m != st.ext_m_end || st.ext_off != st.ext_off_end || st.ext_b != st.ext_b_end) return false;
+    uint32_t tail = raw_size - st.pos;
+    if (tail != lit_cnt - st.lit_used) return false;
+    if ((size_t)(op - dst) != st.pos) return false;
+    if (tail > 0) memcpy(op, lit, tail);
+    return true;
+}
+#define AXZ_RS_WRAP(name, min32, bigfar) \
+AXZ_TARGET_AVX2 AXZ_NOINLINE \
+static bool name( \
+    const uint8_t *tok_p, uint32_t tok_cnt, const uint8_t *off_p, const uint8_t *lit_p, uint32_t lit_cnt, \
+    const uint8_t *ext_l, const uint8_t *ext_l_end, const uint8_t *ext_m, const uint8_t *ext_m_end, \
+    const uint8_t *ext_off, const uint8_t *ext_off_end, \
+    uint8_t *dst, const uint8_t *dst_base, uint32_t raw_size, uint32_t min_match, bool has_far \
+) { \
+    return axz_peak_decode_resolved_impl(tok_p, tok_cnt, off_p, lit_p, lit_cnt, ext_l, ext_l_end, ext_m, ext_m_end, \
+        ext_off, ext_off_end, dst, dst_base, raw_size, min_match, has_far, min32, bigfar); \
+}
+AXZ_RS_WRAP(axz_peak_decode_resolved_avx2, false, false)
+AXZ_RS_WRAP(axz_peak_decode_resolved_min32_avx2, true, false)
+AXZ_RS_WRAP(axz_peak_decode_resolved_bf_avx2, false, true)
+AXZ_RS_WRAP(axz_peak_decode_resolved_min32_bf_avx2, true, true)
+#undef AXZ_RS_WRAP
+#endif /* AXZ_OPT_RESOLVE */
+
+/* Rebuild 16-bit distances from the low bytes of all of them and the high bytes of the wide ones. */
+#if defined(AXZ_OPT_RESOLVE) && AXZ_ARCH_X86_64
+AXZ_TARGET_AVX2 AXZ_NOINLINE
+static bool axz_off8_widen_avx2(const uint8_t *wm, const uint8_t *lo, const uint8_t *hi, uint32_t nw, uint8_t *dst16, uint32_t nc) {
+    const uint8_t *hp = hi, *hend = hi + nw;
+    uint32_t i = 0;
+    for (; i + 32u <= nc; i += 32u) {
+        uint32_t m = axz_load_u32(wm + (i >> 3));
+        if ((size_t)(hend - hp) < (size_t)_mm_popcnt_u32(m)) return false;
+        __m256i H = axz_rs_expand32(&hp, m);
+        __m256i V = _mm256_loadu_si256((const __m256i *)(lo + i));
+        __m256i a = _mm256_unpacklo_epi8(V, H), b = _mm256_unpackhi_epi8(V, H);
+        _mm256_storeu_si256((__m256i *)(dst16 + (size_t)i * 2u),       _mm256_permute2x128_si256(a, b, 0x20));
+        _mm256_storeu_si256((__m256i *)(dst16 + (size_t)i * 2u + 32u), _mm256_permute2x128_si256(a, b, 0x31));
+    }
+    for (; i < nc; i++) {
+        uint32_t v = lo[i];
+        if ((wm[i >> 3] >> (i & 7u)) & 1u) { if (hp == hend) return false; v |= (uint32_t)(*hp++) << 8; }
+        axz_store_u16(dst16 + (size_t)i * 2u, (uint16_t)v);
+    }
+    return hp == hend;
+}
+#endif
+static bool axz_off8_widen(const uint8_t *wm, const uint8_t *lo, const uint8_t *hi, uint32_t nw, uint8_t *dst16, uint32_t nc) {
+#if defined(AXZ_OPT_RESOLVE) && AXZ_ARCH_X86_64
+    if (axz_active_simd() >= AXZ_SIMD_AVX2) return axz_off8_widen_avx2(wm, lo, hi, nw, dst16, nc);
+#endif
+    const uint8_t *hp = hi, *hend = hi + nw;
+    for (uint32_t i = 0; i < nc; i++) {
+        uint32_t v = lo[i];
+        if ((wm[i >> 3] >> (i & 7u)) & 1u) { if (hp == hend) return false; v |= (uint32_t)(*hp++) << 8; }
+        axz_store_u16(dst16 + (size_t)i * 2u, (uint16_t)v);
+    }
+    return hp == hend;
+}
+
+
 AXZ_TARGET_AVX2 AXZ_NOINLINE
 static bool axz_peak_loop_cold_ext_avx2(
     const uint8_t *tok_p, const uint8_t *off_p, const uint8_t *lit_p,
@@ -1823,7 +3040,7 @@ static bool axz_peak_loop_cold_ext_avx2(
                         if (AXZ_UNLIKELY(lit_p > b->lit_end)) return false;
                         if (off >= AXZ_PEAK_NEAR_LIMIT) {
                             if (AXZ_UNLIKELY(ext_off >= b->ext_off_end)) return false;
-                            off = (off & 0x03FFu) | ((size_t)(*ext_off++) << 10);
+                            off = (off & AXZ_FAR_MASK) | ((size_t)(*ext_off++) << AXZ_FAR_SHIFT);
                         }
                         if (l_len == 15u) {
                             for (;;) {
@@ -1876,7 +3093,7 @@ static bool axz_peak_loop_cold_ext_avx2(
                         if (AXZ_UNLIKELY(lit_p > b->lit_end)) return false;
                         if (off >= AXZ_PEAK_NEAR_LIMIT) {
                             if (AXZ_UNLIKELY(ext_off >= b->ext_off_end)) return false;
-                            off = (off & 0x03FFu) | ((size_t)(*ext_off++) << 10);
+                            off = (off & AXZ_FAR_MASK) | ((size_t)(*ext_off++) << AXZ_FAR_SHIFT);
                         }
                         if (l_len == 15u) {
                             for (;;) {
@@ -1940,7 +3157,7 @@ static bool axz_peak_loop_cold_ext_avx2(
                 size_t m_code = tok & 15u;
 
                 size_t is_far  = (off >= AXZ_PEAK_NEAR_LIMIT);
-                size_t far_off = (off & 0x03FFu) | ((size_t)ext_off[0] << 10);
+                size_t far_off = (off & AXZ_FAR_MASK) | ((size_t)ext_off[0] << AXZ_FAR_SHIFT);
                 off = is_far ? far_off : off;
                 ext_off += is_far;
 
@@ -2097,7 +3314,7 @@ static bool axz_decompress_peak_chunk(
         return false;
     }
 
-    if (hdr.tok_mode > AXZ_STREAM_NIB6 || hdr.lit_mode > AXZ_STREAM_NIB6 || hdr.off_hi_mode > AXZ_STREAM_REP0) {
+    if (hdr.tok_mode > AXZ_STREAM_NIB6 || hdr.lit_mode > AXZ_STREAM_NIB6 || hdr.off_hi_mode > AXZ_STREAM_REP0N) {
         return false;
     }
     if (hdr.tok_raw_len > raw_size / 4u || hdr.lit_raw_len > raw_size) return false;
@@ -2110,11 +3327,20 @@ static bool axz_decompress_peak_chunk(
     if (lit_mode == AXZ_STREAM_RAW && hdr.lit_comp_len != hdr.lit_raw_len) return false;
 
     uint64_t off_total = 0;
+    uint32_t off8_nw = 0;
     if (off_hi_mode == AXZ_STREAM_RAW) {
         off_total = (uint64_t)hdr.tok_raw_len * 2ull;
     } else if (off_hi_mode == AXZ_STREAM_REP0) {
         if (hdr.off_hi_comp > hdr.tok_raw_len) return false;
         off_total = (((uint64_t)hdr.tok_raw_len + 7ull) >> 3) + (uint64_t)hdr.off_hi_comp * 2ull;
+    } else if (off_hi_mode == AXZ_STREAM_REP0N) {
+        if (hdr.off_hi_comp > hdr.tok_raw_len) return false;
+        uint64_t nw_at = (uint64_t)hdr_size + hdr.tok_comp_len + (((uint64_t)hdr.tok_raw_len + 7ull) >> 3);
+        if (nw_at + 4ull > (uint64_t)comp_size) return false;
+        off8_nw = axz_load_u32(src + nw_at);
+        if (off8_nw > hdr.off_hi_comp) return false;
+        off_total = (((uint64_t)hdr.tok_raw_len + 7ull) >> 3) + 4ull + (((uint64_t)hdr.off_hi_comp + 7ull) >> 3) +
+                    (uint64_t)hdr.off_hi_comp + (uint64_t)off8_nw;
     } else {
         off_total = (uint64_t)hdr.tok_raw_len + (uint64_t)hdr.off_hi_comp;
     }
@@ -2145,6 +3371,18 @@ static bool axz_decompress_peak_chunk(
         const uint8_t *mask_p = p; p += mask_bytes;
         const uint8_t *new_offs = p; p += (size_t)hdr.off_hi_comp * 2u;
         if (!axz_rep0_expand(new_offs, p, mask_p, sc->dec_off16, hdr.tok_raw_len)) return false;
+        off_p = sc->dec_off16;
+    } else if (off_hi_mode == AXZ_STREAM_REP0N) {
+        uint32_t mask_bytes = (hdr.tok_raw_len + 7u) >> 3, nc = hdr.off_hi_comp;
+        const uint8_t *mask_p = p; p += mask_bytes + 4u;
+        const uint8_t *wm = p; p += (nc + 7u) >> 3;
+        const uint8_t *lo = p; p += nc;
+        const uint8_t *hi = p; p += off8_nw;
+        /* The widened distances sit at the end of the buffer the repeat expansion fills from the start.
+           The expansion reads entry r while writing entry i with r >= i, and loads before it stores. */
+        uint8_t *new16 = sc->dec_off16 + (size_t)(hdr.tok_raw_len - nc) * 2u;
+        if (!axz_off8_widen(wm, lo, hi, off8_nw, new16, nc)) return false;
+        if (!axz_rep0_expand(new16, new16 + (size_t)nc * 2u, mask_p, sc->dec_off16, hdr.tok_raw_len)) return false;
         off_p = sc->dec_off16;
     } else {
         const uint8_t *off_lo_in = p; p += hdr.tok_raw_len;
@@ -2188,12 +3426,19 @@ static bool axz_decompress_peak_chunk(
         dst_base   = work;
         decode_dst = work + dict->len;
     }
+#ifdef AXZ_EXP_WINDOW
+    if (!use_dict) dst_base = dst - axz_exp_hist;
+#endif
 
     size_t min_match = 6u;
     uint8_t mm_code = (hdr.flags & AXZ_PEAK_MIN_MATCH_MASK) >> AXZ_PEAK_MIN_MATCH_SHIFT;
     if (mm_code == 1u) min_match = 4u;
     else if (mm_code == 2u) min_match = 5u;
+#ifdef AXZ_EXP_WINDOW
+    else if (mm_code == 3u) min_match = 3u;
+#else
     else if (mm_code == 3u) min_match = 8u;
+#endif
 
     axz_peak_bounds_t bounds;
     bounds.tok_end     = tok_p + hdr.tok_raw_len;
@@ -2204,13 +3449,70 @@ static bool axz_decompress_peak_chunk(
     bounds.dst_base    = dst_base;
 
     bool dec_ok = false;
+#ifdef AXZ_OPT_RESOLVE
+    if (hdr.flags & AXZ_PEAK_FLAG_BIGFAR) {
+        if (use_dict) return false;
+        if (axz_active_simd() < AXZ_SIMD_AVX2) {
+            /* streams are complete at this point; has_far is "any distance bytes present" */
+            return axz_peak_decode_resolved_scalar(
+                tok_p, hdr.tok_raw_len, off_p, lit_p, hdr.lit_raw_len,
+                ext_l, ext_l_end, ext_m, ext_m_end, ext_off, ext_off_end,
+                decode_dst, dst_base, raw_size, (uint32_t)min_match, ext_off != ext_off_end,
+                (hdr.flags & AXZ_PEAK_FLAG_MIN_DIST32) != 0, true);
+        }
+    }
+#else
+    if (hdr.flags & AXZ_PEAK_FLAG_BIGFAR) return false;
+#endif
 #if AXZ_ARCH_X86_64
     if (axz_active_simd() >= AXZ_SIMD_AVX2) {
         bool cold = (hdr.flags & AXZ_PEAK_FLAG_COLD_EXT) != 0;
+#if defined(AXZ_FORCE_COLD)
+        cold = true;
+#elif defined(AXZ_FORCE_BL)
+        cold = false;
+#endif
         uint64_t ext_off_len = (uint64_t)comp_size - min_bytes;
         bool has_far  = ext_off_len > 0;
         bool cold_far = ext_off_len * 16ull <= (uint64_t)hdr.tok_raw_len;
         uint32_t margin = use_dict ? 0u : (cold ? 48u : 96u);
+#ifdef AXZ_OPT_RESOLVE
+        if (!use_dict) {
+            typedef bool (*axz_rs_fn)(const uint8_t *, uint32_t, const uint8_t *, const uint8_t *, uint32_t,
+                                      const uint8_t *, const uint8_t *, const uint8_t *, const uint8_t *,
+                                      const uint8_t *, const uint8_t *, uint8_t *, const uint8_t *, uint32_t, uint32_t, bool);
+            const bool f_min32 = (hdr.flags & AXZ_PEAK_FLAG_MIN_DIST32) != 0;
+            const bool f_big   = (hdr.flags & AXZ_PEAK_FLAG_BIGFAR) != 0;
+            axz_rs_fn fn = f_big ? (f_min32 ? axz_peak_decode_resolved_min32_bf_avx2 : axz_peak_decode_resolved_bf_avx2)
+                                 : (f_min32 ? axz_peak_decode_resolved_min32_avx2 : axz_peak_decode_resolved_avx2);
+            dec_ok = fn(tok_p, hdr.tok_raw_len, off_p, lit_p, hdr.lit_raw_len,
+                        ext_l, ext_l_end, ext_m, ext_m_end, ext_off, ext_off_end,
+                        decode_dst, dst_base, raw_size, (uint32_t)min_match, has_far);
+        } else
+#endif
+#ifdef AXZ_OPT_LEAN
+        if (!use_dict && (!cold || AXZ_OPT_LEAN >= 2)) {
+#ifdef AXZ_OPT_WIDE64
+            uint32_t lm = 160u;
+#else
+            uint32_t lm = 96u;
+#endif
+#ifdef AXZ_OPT_MM_SPEC
+            if (min_match == 4u) {
+                dec_ok = has_far
+                    ? axz_peak_loop_lean_far4_avx2(tok_p, off_p, lit_p, ext_l, ext_m, ext_off, decode_dst, &bounds, raw_size, lm)
+                    : axz_peak_loop_lean_near4_avx2(tok_p, off_p, lit_p, ext_l, ext_m, ext_off, decode_dst, &bounds, raw_size, lm);
+            } else if (min_match == 6u) {
+                dec_ok = has_far
+                    ? axz_peak_loop_lean_far6_avx2(tok_p, off_p, lit_p, ext_l, ext_m, ext_off, decode_dst, &bounds, raw_size, lm)
+                    : axz_peak_loop_lean_near6_avx2(tok_p, off_p, lit_p, ext_l, ext_m, ext_off, decode_dst, &bounds, raw_size, lm);
+            } else
+#endif
+            dec_ok = has_far
+                ? axz_peak_loop_lean_far_avx2(tok_p, off_p, lit_p, ext_l, ext_m, ext_off, decode_dst, &bounds, raw_size, lm, min_match)
+                : axz_peak_loop_lean_near_avx2(tok_p, off_p, lit_p, ext_l, ext_m, ext_off, decode_dst, &bounds, raw_size, lm, min_match);
+        } else
+#endif
         if (cold) {
             dec_ok = axz_peak_loop_cold_ext_avx2(
                 tok_p, off_p, lit_p, ext_l, ext_m, ext_off, decode_dst,

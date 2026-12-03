@@ -723,6 +723,15 @@ static bool axz_nib6_decode_scalar(const uint8_t *lut, const uint8_t *body, uint
 
 #if AXZ_ARCH_X86_64
 
+/* AXZ_NIB_BRANCHLESS: escapes are always merged with the vector path whenever a stream has any, instead of
+   testing each block of 32 for escapes and patching sparse ones byte by byte. */
+#ifdef AXZ_NIB_BRANCHLESS
+#define AXZ_NIB_ESC_TEST(m)
+#define AXZ_NIB_DENSE(esc, n) (1)
+#else
+#define AXZ_NIB_ESC_TEST(m) (m) != 0 &&
+#define AXZ_NIB_DENSE(esc, n) ((esc) * 4ull >= (uint64_t)(n))
+#endif
 AXZ_TARGET_AVX2 AXZ_INLINE
 bool axz_merge_esc32_avx2(
     __m256i *io_out, __m256i eq_mask, uint32_t m,
@@ -783,7 +792,7 @@ static bool axz_nib4_decode_avx2(const uint8_t *lut, const uint8_t *body, uint8_
             _mm256_storeu_si256((__m256i *)(out_p + 32), _mm256_shuffle_epi8(lut256, n1));
             out_p += 64u;
         }
-    } else if (esc_only * 4ull >= (uint64_t)n) {
+    } else if (AXZ_NIB_DENSE(esc_only, n)) {
         for (uint64_t b = 0; b < sblocks; b++) {
             __m256i p32 = _mm256_loadu_si256((const __m256i *)nib_p);
             nib_p += 32u;
@@ -795,8 +804,8 @@ static bool axz_nib4_decode_avx2(const uint8_t *lut, const uint8_t *body, uint8_
             __m256i eq1  = _mm256_cmpeq_epi8(n1, v15);
             uint32_t m0  = (uint32_t)_mm256_movemask_epi8(eq0);
             uint32_t m1  = (uint32_t)_mm256_movemask_epi8(eq1);
-            if (m0 != 0 && AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out0, eq0, m0, &esc_p, esc_only_end))) return false;
-            if (m1 != 0 && AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out1, eq1, m1, &esc_p, esc_only_end))) return false;
+            if (AXZ_NIB_ESC_TEST(m0) AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out0, eq0, m0, &esc_p, esc_only_end))) return false;
+            if (AXZ_NIB_ESC_TEST(m1) AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out1, eq1, m1, &esc_p, esc_only_end))) return false;
             _mm256_storeu_si256((__m256i *)out_p,        out0);
             _mm256_storeu_si256((__m256i *)(out_p + 32), out1);
             out_p += 64u;
@@ -856,7 +865,7 @@ static bool axz_nib5_decode_avx2(const uint8_t *lut, const uint8_t *body, uint8_
         1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
 
     uint8_t *out_p = dst;
-    if (esc_only * 4ull >= (uint64_t)n && esc_only > 0) {
+    if (AXZ_NIB_DENSE(esc_only, n) && esc_only > 0) {
         for (uint64_t b = 0; b < sblocks; b++) {
             __m256i p32 = _mm256_loadu_si256((const __m256i *)nib_p);
             nib_p += 32u;
@@ -875,8 +884,8 @@ static bool axz_nib5_decode_avx2(const uint8_t *lut, const uint8_t *body, uint8_
             __m256i eq1 = _mm256_and_si256(_mm256_cmpeq_epi8(n1, v15), hm1);
             uint32_t m0 = (uint32_t)_mm256_movemask_epi8(eq0);
             uint32_t m1 = (uint32_t)_mm256_movemask_epi8(eq1);
-            if (m0 != 0 && AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out0, eq0, m0, &esc_p, esc_only_end))) return false;
-            if (m1 != 0 && AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out1, eq1, m1, &esc_p, esc_only_end))) return false;
+            if (AXZ_NIB_ESC_TEST(m0) AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out0, eq0, m0, &esc_p, esc_only_end))) return false;
+            if (AXZ_NIB_ESC_TEST(m1) AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out1, eq1, m1, &esc_p, esc_only_end))) return false;
             _mm256_storeu_si256((__m256i *)out_p,        out0);
             _mm256_storeu_si256((__m256i *)(out_p + 32), out1);
             out_p += 64u;
@@ -946,7 +955,7 @@ static bool axz_nib6_decode_avx2(const uint8_t *lut, const uint8_t *body, uint8_
         1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
 
     uint8_t *out_p = dst;
-    if (esc_only * 4ull >= (uint64_t)n && esc_only > 0) {
+    if (AXZ_NIB_DENSE(esc_only, n) && esc_only > 0) {
         for (uint64_t b = 0; b < sblocks; b++) {
             __m256i p32 = _mm256_loadu_si256((const __m256i *)nib_p); nib_p += 32u;
             __m256i b4_0 = _mm256_set1_epi32((int)axz_load_u32(b4_p));
@@ -973,8 +982,8 @@ static bool axz_nib6_decode_avx2(const uint8_t *lut, const uint8_t *body, uint8_
             __m256i eq1 = _mm256_and_si256(_mm256_cmpeq_epi8(n1, v15), _mm256_and_si256(m4_1, m5_1));
             uint32_t m0 = (uint32_t)_mm256_movemask_epi8(eq0);
             uint32_t m1 = (uint32_t)_mm256_movemask_epi8(eq1);
-            if (m0 != 0 && AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out0, eq0, m0, &esc_p, esc_only_end))) return false;
-            if (m1 != 0 && AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out1, eq1, m1, &esc_p, esc_only_end))) return false;
+            if (AXZ_NIB_ESC_TEST(m0) AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out0, eq0, m0, &esc_p, esc_only_end))) return false;
+            if (AXZ_NIB_ESC_TEST(m1) AXZ_UNLIKELY(!axz_merge_esc32_avx2(&out1, eq1, m1, &esc_p, esc_only_end))) return false;
             _mm256_storeu_si256((__m256i *)out_p,        out0);
             _mm256_storeu_si256((__m256i *)(out_p + 32), out1);
             out_p += 64u;

@@ -105,7 +105,7 @@ bool axz_lane_scratch_init(axz_lane_scratch_t *s) {
     size_t o_tmp_esc   = off; off = axz_align_up(off + cs + 512u, 64u);
     size_t o_ext_l     = off; off = axz_align_up(off + cs / 4u + 256u, 64u);
     size_t o_ext_m     = off; off = axz_align_up(off + cs / 4u + 384u, 64u);
-    size_t o_ext_off   = off; off = axz_align_up(off + cs / 4u + 512u, 64u);
+    size_t o_ext_off   = off; off = axz_align_up(off + cs / 2u + 1024u, 64u);   /* room for two distance planes */
     size_t o_dec_tok   = off; off = axz_align_up(off + cs / 4u + 192u, 64u);
     size_t o_dec_offh  = off; off = axz_align_up(off + cs / 4u + 320u, 64u);
     size_t o_dec_off16 = off; off = axz_align_up(off + cs / 2u + 448u, 64u);
@@ -146,16 +146,35 @@ bool axz_lane_scratch_ensure_hc(axz_lane_scratch_t *s) {
         if (!s->hc_head) return false;
     }
     if (!s->hc_prev) {
-        s->hc_prev = (uint32_t *)axz_aligned_alloc64((size_t)AXZ_CHUNK_SIZE * sizeof(uint32_t));
+        s->hc_prev = (uint32_t *)axz_aligned_alloc64((size_t)AXZ_WINDOW_MAX * sizeof(uint32_t));
         if (!s->hc_prev) return false;
     }
     return true;
 }
 
+bool axz_lane_scratch_ensure_ld(axz_lane_scratch_t *s, uint32_t anchors) {
+    uint32_t bits = 16u;
+    while (bits < AXZ_LD_BITS && (1u << bits) < anchors) bits++;
+    if (s->ld_tab == NULL || s->ld_cap_bits < bits) {
+        axz_aligned_free(s->ld_tab);
+        s->ld_tab = (uint32_t *)axz_aligned_alloc64(((size_t)1u << bits) * sizeof(uint32_t));
+        s->ld_cap_bits = s->ld_tab ? bits : 0u;
+        if (s->ld_tab == NULL) { s->ld_bits = 0u; return false; }
+    }
+    s->ld_bits = bits;
+    return true;
+}
+
+bool axz_lane_scratch_ensure_mm3(axz_lane_scratch_t *s) {
+    if (s->mm3_tab) return true;
+    s->mm3_tab = (uint32_t *)axz_aligned_alloc64(((size_t)1u << AXZ_MM3_HASH_BITS) * sizeof(uint32_t));
+    return s->mm3_tab != NULL;
+}
+
 bool axz_lane_scratch_ensure_dp(axz_lane_scratch_t *s) {
     if (!axz_lane_scratch_ensure_hc(s)) return false;
     if (s->dp_price && s->dp_mlen && s->dp_moff && s->dp_rep0) return true;
-    size_t n = (size_t)AXZ_CHUNK_SIZE + 1u;
+    size_t n = (size_t)AXZ_WINDOW_MAX + 1u;
     if (!s->dp_price) {
         s->dp_price = (uint32_t *)axz_aligned_alloc64(n * sizeof(uint32_t));
         if (!s->dp_price) return false;
@@ -205,6 +224,8 @@ void axz_lane_scratch_free(axz_lane_scratch_t *s) {
     axz_aligned_free(s->dp_mlen);
     axz_aligned_free(s->dp_moff);
     axz_aligned_free(s->dp_rep0);
+    axz_aligned_free(s->ld_tab);
+    axz_aligned_free(s->mm3_tab);
     axz_aligned_free(s->strip_buf);
     axz_aligned_free(s->dedup_keys);
     axz_aligned_free(s->dedup_vals);
@@ -598,6 +619,17 @@ typedef struct axz_comp_job {
     axz_atomic_i32_t failed;
 } axz_comp_job_t;
 
+#ifdef AXZ_EXP_WINDOW
+static uint64_t axz_strip_first(uint64_t cc, uint64_t sc_cnt, uint64_t li) {
+    uint64_t b = cc / sc_cnt, r = cc % sc_cnt;
+    return li * b + (li < r ? li : r);
+}
+static uint32_t axz_strip_chunks(uint64_t cc, uint64_t sc_cnt, uint64_t li) {
+    uint64_t b = cc / sc_cnt, r = cc % sc_cnt;
+    return (uint32_t)(b + (li < r ? 1u : 0u));
+}
+#endif
+
 static void axz_compress_strip_worker(void *varg, uint32_t li, uint32_t lc, axz_lane_scratch_t *sc) {
     (void)lc;
     axz_comp_job_t *job = (axz_comp_job_t *)varg;
@@ -605,7 +637,12 @@ static void axz_compress_strip_worker(void *varg, uint32_t li, uint32_t lc, axz_
     if (li >= sc_cnt) return;
 
     uint64_t cc = job->chunk_count;
+#ifdef AXZ_EXP_WINDOW
+    uint32_t my_chunks = axz_strip_chunks(cc, sc_cnt, li);
+    uint64_t my_first  = axz_strip_first(cc, sc_cnt, li);
+#else
     uint32_t my_chunks = (li < cc) ? (uint32_t)((cc - 1ull - li) / sc_cnt + 1ull) : 0u;
+#endif
     if (my_chunks == 0) {
         job->strips[li].strip_ptr   = NULL;
         job->strips[li].strip_size  = 0;
@@ -618,10 +655,12 @@ static void axz_compress_strip_worker(void *varg, uint32_t li, uint32_t lc, axz_
     size_t   table_bytes = (size_t)my_chunks * sizeof(axz_local_entry_t);
     size_t   need_bytes  = table_bytes + (size_t)my_chunks * ((size_t)chunk_sz + 64u) + 1024u;
     uint32_t dedup_cap   = 0;
+#ifndef AXZ_EXP_WINDOW
     if (job->opts.dedup && my_chunks > 1u) {
         dedup_cap = 64u;
         while (dedup_cap < my_chunks * 4u) dedup_cap <<= 1;
     }
+#endif
 
     if (!axz_lane_scratch_ensure_strip(sc, need_bytes, dedup_cap)) {
         axz_atomic_store_rlx(&job->failed, 1);
@@ -639,7 +678,17 @@ static void axz_compress_strip_worker(void *varg, uint32_t li, uint32_t lc, axz_
     uint32_t cur_off = 0;
 
     for (uint32_t local_i = 0; local_i < my_chunks; local_i++) {
+#ifdef AXZ_EXP_WINDOW
+        uint64_t global_ci = my_first + (uint64_t)local_i;
+        axz_exp_hist = (local_i > 0 && job->opts.transform == AXZ_TRANSFORM_NONE && !job->use_dict) ? chunk_sz : 0u;
+        axz_exp_ld_ok = (job->opts.transform == AXZ_TRANSFORM_NONE && !job->use_dict);
+        axz_exp_strip_off = axz_exp_ld_ok ? (uint32_t)((uint64_t)local_i * chunk_sz) : 0u;
+        uint64_t strip_raw = (uint64_t)my_chunks * chunk_sz;
+        axz_exp_strip_len = strip_raw > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)strip_raw;
+        if (local_i == 0) axz_exp_ld_reset = true;
+#else
         uint64_t global_ci = (uint64_t)li + (uint64_t)local_i * sc_cnt;
+#endif
         uint64_t raw_off   = global_ci * (uint64_t)chunk_sz;
         uint32_t c_raw     = (uint32_t)((job->src_size - raw_off < chunk_sz) ? (job->src_size - raw_off) : chunk_sz);
         const uint8_t *c_in = job->src + raw_off;
@@ -656,6 +705,9 @@ static void axz_compress_strip_worker(void *varg, uint32_t li, uint32_t lc, axz_
         uint32_t c_size = axz_compress_chunk(
             job->opts.level, false, c_in, c_raw, out_p, sc,
             job->use_dict ? job->opts.dict : NULL, &c_mode);
+#ifdef AXZ_EXP_WINDOW
+        axz_exp_hist = 0; axz_exp_ld_ok = false; axz_exp_strip_off = 0; axz_exp_strip_len = 0;
+#endif
 
         if (c_mode == AXZ_CHUNK_ZERO) {
             entries[local_i].payload_offset = 0;
@@ -866,6 +918,39 @@ static void axz_decompress_strip_worker(void *varg, uint32_t li, uint32_t lc, ax
     uint64_t src_len = (uint64_t)job->src_size;
     uint64_t sc_cnt  = job->hdr.strip_count;
     uint64_t cc      = job->hdr.chunk_count;
+
+#ifdef AXZ_EXP_WINDOW
+    for (uint64_t s = li; s < sc_cnt; s += lc) {
+        axz_strip_desc_t sd = axz_read_strip_desc(src_ptr, (uint32_t)s);
+        uint64_t table_bytes = (uint64_t)sd.chunk_count * sizeof(axz_local_entry_t);
+        if (sd.strip_offset > src_len || (uint64_t)sd.strip_size > src_len - sd.strip_offset || table_bytes > sd.strip_size ||
+            sd.chunk_count != axz_strip_chunks(cc, sc_cnt, s)) {
+            axz_set_err(&job->status, AXZ_ERR_CORRUPT);
+            return;
+        }
+        if (job->has_crc && axz_checksum32(src_ptr + sd.strip_offset, sd.strip_size) != sd.strip_crc) {
+            axz_set_err(&job->status, AXZ_ERR_CHECKSUM);
+            return;
+        }
+        const uint8_t *strip_base = src_ptr + sd.strip_offset;
+        uint64_t payload_base = sd.strip_offset + table_bytes;
+        uint64_t payload_max  = sd.strip_size - table_bytes;
+        uint64_t first = axz_strip_first(cc, sc_cnt, s);
+        bool hist_ok = (job->transform == AXZ_TRANSFORM_NONE) && (job->dict == NULL);
+        for (uint32_t local_i = 0; local_i < sd.chunk_count; local_i++) {
+            uint64_t global_ci = first + local_i;
+            axz_local_entry_t ent = axz_read_local_entry(strip_base, local_i);
+            axz_exp_hist = hist_ok ? (uint32_t)((uint64_t)local_i * job->hdr.chunk_size) : 0u;   /* the whole strip so far */
+            bool ok = global_ci < cc && axz_decode_one_chunk(job, sc, global_ci, payload_base, payload_max, ent);
+            axz_exp_hist = 0;
+            if (!ok) {
+                axz_set_err(&job->status, AXZ_ERR_CORRUPT);
+                return;
+            }
+        }
+    }
+    return;
+#endif
 
     if (lc == sc_cnt) {
         axz_strip_desc_t sd = axz_read_strip_desc(src_ptr, li);

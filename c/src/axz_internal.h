@@ -120,7 +120,30 @@ AXZ_INLINE bool axz_atomic_cas_strong(axz_atomic_i32_t *a, int *expected, int de
 #define AXZ_TURBO_MIN_MATCH      6u
 #define AXZ_TURBO_HASH_BITS      14u
 #define AXZ_TURBO_HASH_SIZE      (1u << AXZ_TURBO_HASH_BITS)
+#ifdef AXZ_EXP_WINDOW
+/* Low distance bits kept in the 16-bit code of a mid or far distance. The two top code ranges of
+   (1 << AXZ_FAR_SHIFT) values each mark far (+2 bytes) and mid (+1 byte) distances. */
+#ifndef AXZ_FAR_SHIFT
+#define AXZ_FAR_SHIFT            11u
+#endif
+#define AXZ_FAR_MASK             ((1u << AXZ_FAR_SHIFT) - 1u)
+#define AXZ_PEAK_NEAR_LIMIT      (0x10000u - (1u << AXZ_FAR_SHIFT))
+#define AXZ_WINDOW_MAX           (2u * AXZ_CHUNK_SIZE)
+#else
 #define AXZ_PEAK_NEAR_LIMIT      0xFC00u     /* 64,512 direct u16 offsets */
+#define AXZ_FAR_MASK             0x03FFu
+#define AXZ_FAR_SHIFT            10u
+#define AXZ_WINDOW_MAX           AXZ_CHUNK_SIZE
+#endif
+extern _Thread_local uint32_t axz_exp_hist;
+extern _Thread_local uint32_t axz_exp_strip_off;   /* bytes of this strip before the current chunk */
+extern _Thread_local bool     axz_exp_ld_ok;       /* the strip is contiguous in memory behind the chunk */
+extern _Thread_local uint32_t axz_exp_strip_len;   /* raw bytes in this strip */
+extern _Thread_local bool     axz_exp_ld_reset;    /* set at the start of a strip: its long-distance table is stale */
+/* Largest long-distance table, as log2 of its entry count. The table is sized to the strip up to this. */
+#ifndef AXZ_LD_BITS
+#define AXZ_LD_BITS 22u
+#endif
 #define AXZ_PEAK_HASH_BITS       14u
 #define AXZ_PEAK_HASH_SIZE       (1u << AXZ_PEAK_HASH_BITS)
 #define AXZ_PEAK_POS_MASK        0x3FFFFu    /* 18 bits = 0..262,143 */
@@ -148,6 +171,9 @@ AXZ_INLINE bool axz_atomic_cas_strong(axz_atomic_i32_t *a, int *expected, int de
 #define AXZ_PEAK_FLAG_STATIC_DICT    (1u << 1)
 #define AXZ_PEAK_FLAG_TOK_STATIC_LUT (1u << 2)
 #define AXZ_PEAK_FLAG_LIT_STATIC_LUT (1u << 3)
+#define AXZ_PEAK_FLAG_MIN_DIST32    (1u << 6)   /* every match distance in the chunk is >= 32 */
+#define AXZ_PEAK_FLAG_BIGFAR        (1u << 7)   /* three distance classes: near, mid (+1 byte), far (+2 bytes) */
+#define AXZ_BIGFAR_NEAR_LIMIT        (0x10000u - (2u << AXZ_FAR_SHIFT))   /* codes below this are direct distances in a BIGFAR chunk */
 #define AXZ_PEAK_MIN_MATCH_SHIFT     4u
 #define AXZ_PEAK_MIN_MATCH_MASK      0x30u
 
@@ -166,6 +192,7 @@ typedef enum axz_stream_mode {
     AXZ_STREAM_NIB5 = 2,
     AXZ_STREAM_NIB6 = 3,
     AXZ_STREAM_REP0 = 4,
+    AXZ_STREAM_REP0N = 5,   /* REP0 with new distances under 256 stored in one byte */
 } axz_stream_mode_t;
 
 /* 48-byte AXZ Archive Header */
@@ -377,6 +404,10 @@ typedef struct axz_lane_scratch {
     uint32_t *dp_mlen;       /* 262145 u32 (1 MiB, lazy-allocated for level 5 DP) */
     uint32_t *dp_moff;       /* 262145 u32 (1 MiB, lazy-allocated for level 5 DP) */
     uint32_t *dp_rep0;       /* 262145 u32 (1 MiB, lazy-allocated for level 5 DP) */
+    uint32_t *ld_tab;        /* long-distance candidates: last strip position per 8-byte hash (lazy) */
+    uint32_t  ld_bits;       /* log2 of the entries in use for the current strip */
+    uint32_t  ld_cap_bits;   /* log2 of the entries allocated */
+    uint32_t *mm3_tab;       /* last position per 3-byte hash, level 5 with 3-byte matches (lazy) */
     uint8_t  *work;          /* 256 KiB + 256 B (dict+chunk workspace) */
     uint8_t  *xform_tile;    /* 256 KiB + 128 B (per-chunk transform tile) */
     uint8_t  *tokens;
@@ -414,6 +445,9 @@ typedef struct axz_lane_scratch {
 bool axz_lane_scratch_init(axz_lane_scratch_t *s);
 bool axz_lane_scratch_ensure_hc(axz_lane_scratch_t *s);
 bool axz_lane_scratch_ensure_dp(axz_lane_scratch_t *s);
+bool axz_lane_scratch_ensure_ld(axz_lane_scratch_t *s, uint32_t anchors);
+bool axz_lane_scratch_ensure_mm3(axz_lane_scratch_t *s);
+#define AXZ_MM3_HASH_BITS 15u
 bool axz_lane_scratch_ensure_strip(axz_lane_scratch_t *s, size_t need_bytes, uint32_t need_dedup_cap);
 void axz_lane_scratch_free(axz_lane_scratch_t *s);
 uint8_t *axz_lane_dict_prepare(axz_lane_scratch_t *s, const axz_dict_t *dict);
